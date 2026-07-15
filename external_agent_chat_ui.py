@@ -44,6 +44,8 @@ from agent_core.agent_tools import (
     parse_agent_payload,
 )
 from agent_core.background_tools import BackgroundToolJob
+from agent_core.sop_policy import load_sop_policy
+from agent_core.sop_workflow import SopWorkflowEngine, load_sop_workflow
 from voice_agent import VoiceConfig, VoiceEventType, VoiceOrchestrator, select_and_start_voice_session
 
 
@@ -57,11 +59,23 @@ class VoiceIntentDecision:
     source: str = "rule"
 
 
+def _log_dialogue(role: str, text: str, source: str = "chat") -> None:
+    # 数据采集钩子：DATA_COLLECTION 未启用时零开销。采集异常不得影响主流程。
+    try:
+        from agent_core.data_collector import get_collector
+
+        collector = get_collector()
+        if collector is not None:
+            collector.log_dialogue(role, text, source=source)
+    except Exception:
+        pass
+
+
 class ExternalAgentChatApp:
     def __init__(
         self,
         *,
-        model: str = "gpt-4o",
+        model: str = "deepseek-v4-flash",
         plugin_host: str = "127.0.0.1",
         plugin_port: int = 49120,
         xp_host: str = "127.0.0.1",
@@ -69,11 +83,16 @@ class ExternalAgentChatApp:
     ) -> None:
         self._configure_dpi_awareness()
 
-        self.model = model
+        # OPENAI_MODEL env 覆盖构造默认；为将来切到本地微调模型留入口
+        self.model = os.getenv("OPENAI_MODEL") or model
         self.voice_config = VoiceConfig.from_env()
         self.voice = VoiceOrchestrator(self.voice_config)
         self.voice_session = None
         self.voice_ui_running = False
+        self._voice_ptt_pressed = False
+        self._voice_settings_window: tk.Toplevel | None = None
+        self._hotkey_listener = None
+        self._tk_ptt_key_bound = ""
         self._voice_partial_rendered = ""
         self._voice_final_seen = ""
         self._voice_final_seen_role = ""
@@ -92,6 +111,9 @@ class ExternalAgentChatApp:
         self._voice_intent_llm_threshold = float(os.getenv("VOICE_INTENT_LLM_THRESHOLD", "0.55") or "0.55")
         self._voice_transcript_from_model_capable = True
         self._voice_playback_text_last = ""
+        self.workflow_stage_var: tk.StringVar | None = None
+        self.workflow_step_var: tk.StringVar | None = None
+        self.workflow_next_var: tk.StringVar | None = None
         self._pending_voice_prompts: queue.Queue[str] = queue.Queue(maxsize=16)
         self._strategy_lock = threading.Lock()
         self._strategy_version = 0
@@ -109,7 +131,11 @@ class ExternalAgentChatApp:
             timeout_ms=1000,
         )
         self.situation_engine = SituationInferenceEngine()
-        self.guard = ActionGuard()
+        base_dir = Path(__file__).resolve().parent
+        self.sop_policy = load_sop_policy(base_dir)
+        self.sop_workflow = load_sop_workflow(base_dir)
+        self.workflow_engine = SopWorkflowEngine(self.sop_workflow)
+        self.guard = ActionGuard(sop_policy=self.sop_policy)
         axis_cfg = Path(__file__).resolve().parent / "control_axis_config.json"
         self.executor = ActionExecutor.from_axis_config(
             xp_host=xp_host,
@@ -117,12 +143,13 @@ class ExternalAgentChatApp:
             timeout_ms=1000,
             config_path=axis_cfg,
         )
-        self.fast_policy = load_fast_path_policy(Path(__file__).resolve().parent)
+        self.fast_policy = load_fast_path_policy(base_dir)
         self.tools = AgentToolBridge(
             monitor=self.monitor,
             situation_engine=self.situation_engine,
             guard=self.guard,
             executor=self.executor,
+            workflow_engine=self.workflow_engine,
         )
         self.fast_router = FastCommandRouter(self.tools, policy=self.fast_policy)
         self.monitor.start()
@@ -159,12 +186,15 @@ class ExternalAgentChatApp:
         self.root.minsize(980, 680)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.configure(bg="#EEF3FA")
+        for warning in self.sop_policy.warnings:
+            self._log_terminal(f"[sop_policy] {warning}")
+        for warning in self.sop_workflow.warnings:
+            self._log_terminal(f"[sop_workflow] {warning}")
+        self._build_menu_bar()
         self._apply_tk_scaling()
-        self.voice_speaker_var = tk.StringVar(master=self.root, value=os.getenv("VOLCENGINE_TTS_SPEAKER", "zh_female_vv_jupiter_bigtts"))
-        self.voice_input_mod_var = tk.StringVar(master=self.root, value=os.getenv("DOUBAO_INPUT_MOD", "keep_alive"))
-        self.voice_end_smooth_var = tk.StringVar(master=self.root, value=os.getenv("DOUBAO_END_SMOOTH_MS", "1500"))
-        self.voice_custom_vad_var = tk.BooleanVar(master=self.root, value=(os.getenv("DOUBAO_ENABLE_CUSTOM_VAD", "false").lower() in {"1", "true", "yes", "on"}))
-        self.voice_vad_silence_var = tk.StringVar(master=self.root, value=os.getenv("VOICE_VAD_SILENCE_MS", str(self.voice_config.vad_silence_ms)))
+        self._init_voice_setting_vars()
+        self._sync_voice_env_from_vars()
+        self._bind_push_to_talk_keys()
 
         self._init_styles()
         self._build_ui()
@@ -216,6 +246,187 @@ class ExternalAgentChatApp:
         except Exception:
             pass
 
+    def _build_menu_bar(self) -> None:
+        menu = tk.Menu(self.root)
+        settings_menu = tk.Menu(menu, tearoff=0)
+        settings_menu.add_command(label="Voice Engine...", command=self._open_voice_settings)
+        settings_menu.add_separator()
+        settings_menu.add_command(label="Reload Voice Config", command=self._apply_voice_runtime_settings)
+        menu.add_cascade(label="Settings", menu=settings_menu)
+        self.root.config(menu=menu)
+
+    def _init_voice_setting_vars(self) -> None:
+        self.voice_ui_language_var = tk.StringVar(master=self.root, value=self.voice_config.ui_language)
+        self.voice_reply_language_var = tk.StringVar(master=self.root, value=self.voice_config.voice_reply_language)
+        self.voice_ptt_key_var = tk.StringVar(master=self.root, value=self.voice_config.ptt_key)
+        self.voice_ptt_hint_var = tk.StringVar(master=self.root, value="")
+        self.voice_speaker_var = tk.StringVar(master=self.root, value=os.getenv("VOLCENGINE_TTS_SPEAKER", "zh_female_vv_jupiter_bigtts"))
+        self.voice_input_mod_var = tk.StringVar(master=self.root, value=os.getenv("DOUBAO_INPUT_MOD", "push_to_talk"))
+        self.voice_end_smooth_var = tk.StringVar(master=self.root, value=os.getenv("DOUBAO_END_SMOOTH_MS", "1500"))
+        self.voice_custom_vad_var = tk.BooleanVar(
+            master=self.root,
+            value=(os.getenv("DOUBAO_ENABLE_CUSTOM_VAD", "false").lower() in {"1", "true", "yes", "on"}),
+        )
+        self.voice_vad_silence_var = tk.StringVar(master=self.root, value=os.getenv("VOICE_VAD_SILENCE_MS", str(self.voice_config.vad_silence_ms)))
+        self._refresh_voice_hint_text()
+
+    def _bind_push_to_talk_keys(self) -> None:
+        try:
+            from pynput import keyboard  # type: ignore
+
+            self._hotkey_listener = keyboard.Listener(
+                on_press=self._on_global_key_press,
+                on_release=self._on_global_key_release,
+            )
+            self._hotkey_listener.daemon = True
+            self._hotkey_listener.start()
+            self._log_terminal("[voice_hotkey] pynput listener started")
+        except Exception as exc:
+            self._log_terminal(f"[voice_hotkey] pynput unavailable: {type(exc).__name__}: {exc}")
+            self._bind_tk_push_to_talk_fallback()
+
+    def _bind_tk_push_to_talk_fallback(self) -> None:
+        key = self.voice_ptt_key_var.get().strip().upper() or "F12"
+        if self._tk_ptt_key_bound:
+            self.root.unbind_all(f"<KeyPress-{self._tk_ptt_key_bound}>")
+            self.root.unbind_all(f"<KeyRelease-{self._tk_ptt_key_bound}>")
+        self.root.bind_all(f"<KeyPress-{key}>", self._on_push_to_talk_press)
+        self.root.bind_all(f"<KeyRelease-{key}>", self._on_push_to_talk_release)
+        self._tk_ptt_key_bound = key
+
+    def _on_global_key_press(self, key) -> None:
+        if self._is_key_match(key, self.voice_ptt_key_var.get()):
+            self.root.after(0, self._on_push_to_talk_press)
+
+    def _on_global_key_release(self, key) -> None:
+        if self._is_key_match(key, self.voice_ptt_key_var.get()):
+            self.root.after(0, self._on_push_to_talk_release)
+
+    @staticmethod
+    def _is_key_match(key, expected: str) -> bool:
+        try:
+            from pynput import keyboard  # type: ignore
+
+            expected = (expected or "f12").strip().lower()
+            if expected.startswith("f") and len(expected) <= 3:
+                mapping = {
+                    "f8": keyboard.Key.f8,
+                    "f9": keyboard.Key.f9,
+                    "f10": keyboard.Key.f10,
+                    "f11": keyboard.Key.f11,
+                    "f12": keyboard.Key.f12,
+                    "pause": keyboard.Key.pause,
+                }
+                return key == mapping.get(expected)
+        except Exception:
+            return False
+        return False
+
+    def _on_push_to_talk_press(self, event=None) -> None:
+        if not self.voice_config.enabled or not self._is_push_to_talk_mode():
+            return
+        if self._voice_ptt_pressed:
+            return
+        self._voice_ptt_pressed = True
+        if self.voice_session is not None:
+            self.voice_session.set_push_to_talk_pressed(True)
+        self._set_status(self.voice_ptt_hint_var.get())
+
+    def _on_push_to_talk_release(self, event=None) -> None:
+        if not self.voice_config.enabled or not self._is_push_to_talk_mode():
+            return
+        if not self._voice_ptt_pressed:
+            return
+        self._voice_ptt_pressed = False
+        if self.voice_session is not None:
+            self.voice_session.set_push_to_talk_pressed(False)
+        self._set_status(self._voice_text("voice_running"))
+
+    def _voice_text(self, key: str, *, lang: str | None = None) -> str:
+        language = lang or self.voice_ui_language_var.get()
+        texts = {
+            "zh": {
+                "settings_title": "语音设置",
+                "ui_language": "界面语言",
+                "voice_reply_language": "语音回复语言",
+                "voice_speaker": "Voice Speaker",
+                "input_mode": "Input Mode",
+                "input_mode_keep": "持续监听",
+                "input_mode_ptt": "按住说话",
+                "end_smooth": "EndSmooth(ms)",
+                "vad_silence": "VAD Silence(ms)",
+                "custom_vad": "Custom VAD",
+                "apply": "应用",
+                "close": "关闭",
+                "voice_start": "Voice Start",
+                "voice_stop": "Voice Stop",
+                "push_to_talk_hint": "按住 F12 说话（全局热键）",
+                "menu_settings": "设置",
+                "ptt_key": "按住说话按键",
+                "voice_engine": "语音引擎",
+                "ready_message": "Co-Pilot 已就绪。语音模式下按住 {key} 说话。",
+                "voice_disabled": "语音已被 VOICE_ENABLED=false 禁用",
+                "voice_running": "Voice running",
+                "voice_stopped": "Voice stopped",
+                "voice_settings_applied": "语音设置已应用",
+                "voice_start_failed": "语音启动失败：{error}",
+                "voice_apply_failed": "应用语音设置失败：{error}",
+                "voice_backend_processing": "正在通过后台 agent 处理语音指令...",
+                "processing": "处理中...",
+                "tts_queued": "TTS Playback: 后台结果已加入播报队列",
+                "tts_unavailable": "TTS Playback 不可用；后台结果已显示在 UI",
+            },
+            "en": {
+                "settings_title": "Voice Settings",
+                "ui_language": "UI Language",
+                "voice_reply_language": "Voice Reply Language",
+                "voice_speaker": "Voice Speaker",
+                "input_mode": "Input Mode",
+                "input_mode_keep": "Continuous Listen",
+                "input_mode_ptt": "Push to Talk",
+                "end_smooth": "EndSmooth(ms)",
+                "vad_silence": "VAD Silence(ms)",
+                "custom_vad": "Custom VAD",
+                "apply": "Apply",
+                "close": "Close",
+                "voice_start": "Voice Start",
+                "voice_stop": "Voice Stop",
+                "push_to_talk_hint": "Hold F12 to speak (global)",
+                "menu_settings": "Settings",
+                "ptt_key": "Push-to-talk Key",
+                "voice_engine": "Voice Engine",
+                "ready_message": "Co-Pilot is ready. Hold {key} to speak in voice mode.",
+                "voice_disabled": "Voice is disabled by VOICE_ENABLED=false",
+                "voice_running": "Voice running",
+                "voice_stopped": "Voice stopped",
+                "voice_settings_applied": "Voice settings applied",
+                "voice_start_failed": "Voice start failed: {error}",
+                "voice_apply_failed": "Apply voice settings failed: {error}",
+                "voice_backend_processing": "Processing voice command via backend agent...",
+                "processing": "Processing...",
+                "tts_queued": "TTS Playback: backend result queued",
+                "tts_unavailable": "TTS Playback unavailable; backend result shown in UI",
+            },
+        }
+        return texts.get(language, texts["zh"]).get(key, key)
+
+    def _current_ui_lang(self) -> str:
+        lang = (self.voice_ui_language_var.get() or "zh").strip().lower()
+        return "en" if lang == "en" else "zh"
+
+    def _current_voice_lang(self) -> str:
+        lang = (self.voice_reply_language_var.get() or "auto").strip().lower()
+        if lang in {"zh", "en"}:
+            return lang
+        return self._current_ui_lang()
+
+    def _refresh_voice_hint_text(self) -> None:
+        key = self.voice_ptt_key_var.get().strip().upper() or "F12"
+        if (self.voice_ui_language_var.get() or "zh").strip().lower() == "en":
+            self.voice_ptt_hint_var.set(f"Hold {key} to speak (global)")
+        else:
+            self.voice_ptt_hint_var.set(f"按住 {key} 说话（全局热键）")
+
     def _init_styles(self) -> None:
         style = ttk.Style()
         style.theme_use("clam")
@@ -246,6 +457,15 @@ class ExternalAgentChatApp:
         self._create_health_item(health_card, "backend", "Backend Running")
         self._create_health_item(health_card, "tts", "TTS Playback")
 
+        workflow_bar = ttk.Frame(outer, style="Card.TFrame", padding=(14, 8, 14, 8))
+        workflow_bar.pack(fill=tk.X, pady=(0, 10))
+        self.workflow_stage_var = tk.StringVar(master=self.root, value="SOP Stage: unavailable")
+        self.workflow_step_var = tk.StringVar(master=self.root, value="Current Step: unavailable")
+        self.workflow_next_var = tk.StringVar(master=self.root, value="Next: unavailable")
+        ttk.Label(workflow_bar, textvariable=self.workflow_stage_var, style="Status.TLabel").pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(workflow_bar, textvariable=self.workflow_step_var, style="Status.TLabel").pack(side=tk.LEFT, padx=(0, 8))
+        ttk.Label(workflow_bar, textvariable=self.workflow_next_var, style="Status.TLabel").pack(side=tk.LEFT)
+
         chat_card = ttk.Frame(outer, style="Card.TFrame", padding=(10, 10, 10, 10))
         chat_card.pack(fill=tk.BOTH, expand=True)
 
@@ -260,39 +480,71 @@ class ExternalAgentChatApp:
         self.messages_frame.bind("<Configure>", self._on_messages_configure)
         self.chat_canvas.bind("<Configure>", self._on_canvas_resize)
 
-        composer_card = ttk.Frame(outer, style="Card.TFrame", padding=(12, 10, 12, 8))
+        composer_card = ttk.Frame(outer, style="Card.TFrame", padding=(12, 12, 12, 10))
         composer_card.pack(fill=tk.X, pady=(10, 0))
 
-        input_row = ttk.Frame(composer_card, style="Card.TFrame")
-        input_row.pack(fill=tk.X)
+        control_row = ttk.Frame(composer_card, style="Card.TFrame")
+        control_row.pack(fill=tk.X)
 
-        self.input_text = tk.Text(input_row, height=3, wrap=tk.WORD, font=("Segoe UI", 11), bg="#F4F8FF", fg="#0F172A", bd=1, relief="solid", padx=8, pady=6)
-        self.input_text.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self.input_text.bind("<Return>", self._on_enter_send)
-        self.input_text.bind("<Shift-Return>", self._on_shift_enter)
-        self.input_text.focus_set()
-
-        self.send_button = ttk.Button(input_row, text="Send", style="Primary.TButton", command=self._on_send)
-        self.send_button.pack(side=tk.LEFT, padx=(10, 0))
-        self.voice_button = ttk.Button(input_row, text="Voice Start", style="Primary.TButton", command=self._toggle_voice_session)
-        self.voice_button.pack(side=tk.LEFT, padx=(8, 0))
-        self._build_voice_settings(composer_card)
+        self.voice_button = ttk.Button(control_row, text=self._voice_text("voice_start"), style="Primary.TButton", command=self._toggle_voice_session)
+        self.voice_button.pack(side=tk.LEFT)
+        ttk.Button(control_row, text=self._voice_text("settings_title"), command=self._open_voice_settings).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Label(control_row, textvariable=self.voice_ptt_hint_var, style="InputHint.TLabel").pack(side=tk.LEFT, padx=(16, 0))
 
         bottom_row = ttk.Frame(composer_card, style="Card.TFrame")
         bottom_row.pack(fill=tk.X, pady=(8, 0))
-        ttk.Label(bottom_row, text="Enter to send, Shift+Enter for newline", style="InputHint.TLabel").pack(side=tk.LEFT)
-
         self.status_var = tk.StringVar(value="Ready")
         self.status_label = ttk.Label(bottom_row, textvariable=self.status_var, style="Status.TLabel")
         self.status_label.pack(side=tk.RIGHT)
 
-    def _build_voice_settings(self, parent: ttk.Frame) -> None:
-        row = ttk.Frame(parent, style="Card.TFrame")
-        row.pack(fill=tk.X, pady=(8, 0))
-        ttk.Label(row, text="Voice Speaker", style="InputHint.TLabel").pack(side=tk.LEFT)
+    def _open_voice_settings(self) -> None:
+        if self._voice_settings_window is not None and self._voice_settings_window.winfo_exists():
+            self._voice_settings_window.lift()
+            self._voice_settings_window.focus_force()
+            return
+        win = tk.Toplevel(self.root)
+        win.title(self._voice_text("settings_title"))
+        win.geometry("720x430")
+        win.transient(self.root)
+        win.grab_set()
+        self._voice_settings_window = win
+
+        body = ttk.Frame(win, padding=18)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        title = ttk.Label(body, text=self._voice_text("voice_engine"), style="HeaderTitle.TLabel")
+        title.pack(anchor="w", pady=(0, 12))
+
+        lang_row = ttk.Frame(body)
+        lang_row.pack(fill=tk.X, pady=(0, 12))
+        ttk.Label(lang_row, text=self._voice_text("ui_language")).pack(side=tk.LEFT)
+        ui_lang = ttk.Combobox(lang_row, width=12, state="readonly", textvariable=self.voice_ui_language_var, values=("zh", "en", "auto"))
+        ui_lang.pack(side=tk.LEFT, padx=(8, 16))
+        ttk.Label(lang_row, text=self._voice_text("voice_reply_language")).pack(side=tk.LEFT)
+        reply_lang = ttk.Combobox(lang_row, width=12, state="readonly", textvariable=self.voice_reply_language_var, values=("auto", "zh", "en"))
+        reply_lang.pack(side=tk.LEFT, padx=(8, 0))
+
+        mode_row = ttk.Frame(body)
+        mode_row.pack(fill=tk.X, pady=(0, 12))
+        ttk.Label(mode_row, text=self._voice_text("input_mode")).pack(side=tk.LEFT)
+        input_mode = ttk.Combobox(
+            mode_row,
+            width=16,
+            state="readonly",
+            textvariable=self.voice_input_mod_var,
+            values=("keep_alive", "push_to_talk"),
+        )
+        input_mode.pack(side=tk.LEFT, padx=(8, 16))
+        ttk.Label(mode_row, text=self._voice_text("ptt_key")).pack(side=tk.LEFT)
+        ptt_key = ttk.Combobox(mode_row, width=10, state="readonly", textvariable=self.voice_ptt_key_var, values=("f8", "f9", "f10", "f11", "f12", "pause"))
+        ptt_key.pack(side=tk.LEFT, padx=(8, 0))
+
+        speaker_row = ttk.Frame(body)
+        speaker_row.pack(fill=tk.X, pady=(0, 12))
+        ttk.Label(speaker_row, text=self._voice_text("voice_speaker")).pack(side=tk.LEFT)
         speaker = ttk.Combobox(
-            row,
-            width=28,
+            speaker_row,
+            width=34,
             state="readonly",
             textvariable=self.voice_speaker_var,
             values=(
@@ -302,22 +554,28 @@ class ExternalAgentChatApp:
                 "zh_male_xiaotian_jupiter_bigtts",
             ),
         )
-        speaker.pack(side=tk.LEFT, padx=(6, 12))
-        ttk.Label(row, text="Input Mode", style="InputHint.TLabel").pack(side=tk.LEFT)
-        input_mode = ttk.Combobox(
-            row,
-            width=14,
-            state="readonly",
-            textvariable=self.voice_input_mod_var,
-            values=("keep_alive", "push_to_talk"),
-        )
-        input_mode.pack(side=tk.LEFT, padx=(6, 12))
-        ttk.Label(row, text="EndSmooth(ms)", style="InputHint.TLabel").pack(side=tk.LEFT)
-        tk.Entry(row, width=7, textvariable=self.voice_end_smooth_var).pack(side=tk.LEFT, padx=(6, 12))
-        ttk.Label(row, text="VAD Silence(ms)", style="InputHint.TLabel").pack(side=tk.LEFT)
-        tk.Entry(row, width=7, textvariable=self.voice_vad_silence_var).pack(side=tk.LEFT, padx=(6, 12))
-        ttk.Checkbutton(row, text="Custom VAD", variable=self.voice_custom_vad_var).pack(side=tk.LEFT, padx=(6, 12))
-        ttk.Button(row, text="Apply Voice", command=self._apply_voice_runtime_settings).pack(side=tk.LEFT)
+        speaker.pack(side=tk.LEFT, padx=(8, 0))
+
+        vad_row = ttk.Frame(body)
+        vad_row.pack(fill=tk.X, pady=(0, 12))
+        ttk.Label(vad_row, text=self._voice_text("end_smooth")).pack(side=tk.LEFT)
+        tk.Entry(vad_row, width=8, textvariable=self.voice_end_smooth_var).pack(side=tk.LEFT, padx=(8, 16))
+        ttk.Label(vad_row, text=self._voice_text("vad_silence")).pack(side=tk.LEFT)
+        tk.Entry(vad_row, width=8, textvariable=self.voice_vad_silence_var).pack(side=tk.LEFT, padx=(8, 16))
+        ttk.Checkbutton(vad_row, text=self._voice_text("custom_vad"), variable=self.voice_custom_vad_var).pack(side=tk.LEFT)
+
+        button_row = ttk.Frame(body)
+        button_row.pack(fill=tk.X, pady=(16, 0))
+        ttk.Button(button_row, text=self._voice_text("apply"), command=self._apply_voice_runtime_settings_from_ui).pack(side=tk.LEFT)
+        ttk.Button(button_row, text=self._voice_text("close"), command=win.destroy).pack(side=tk.RIGHT)
+        win.protocol("WM_DELETE_WINDOW", win.destroy)
+
+    def _apply_voice_runtime_settings_from_ui(self) -> None:
+        self._apply_voice_runtime_settings()
+        if self._voice_settings_window is not None and self._voice_settings_window.winfo_exists():
+            self._voice_settings_window.destroy()
+            self._voice_settings_window = None
+            self.root.after(0, self._open_voice_settings)
 
     def _create_health_item(self, parent: ttk.Frame, key: str, title: str) -> None:
         row = tk.Frame(parent, bg="#FFFFFF")
@@ -361,6 +619,7 @@ class ExternalAgentChatApp:
 
     def _append_chat(self, role: str, text: str) -> None:
         role_key = role.strip().lower()
+        _log_dialogue(role, text)
         outer = tk.Frame(self.messages_frame, bg="#F8FBFF")
         outer.pack(fill=tk.X, pady=6, padx=8)
 
@@ -421,45 +680,38 @@ class ExternalAgentChatApp:
 
     def _toggle_voice_session(self) -> None:
         if not self.voice_config.enabled:
-            self._set_status("Voice disabled by VOICE_ENABLED=false")
+            self._set_status(self._voice_text("voice_disabled"))
             return
         try:
             if self.voice_ui_running and self.voice_session is not None:
                 self.voice_session.stop()
                 self.voice_ui_running = False
-                self.voice_button.configure(text="Voice Start")
-                self._set_status("Voice stopped")
+                self.voice_button.configure(text=self._voice_text("voice_start"))
+                self._set_status(self._voice_text("voice_stopped"))
                 return
             if self.voice_session is None:
                 self.voice_session = select_and_start_voice_session(self.voice_config, self.voice, log_fn=self._log_terminal)
             else:
                 self.voice_session.start()
             self.voice_ui_running = True
-            self.voice_button.configure(text="Voice Stop")
-            self._set_status("Voice running")
+            self.voice_button.configure(text=self._voice_text("voice_stop"))
+            self._set_status(self._voice_text("voice_running"))
         except Exception as exc:
-            self._set_status(f"Voice start failed: {type(exc).__name__}")
+            self._set_status(self._voice_text("voice_start_failed").format(error=type(exc).__name__))
             self._log_terminal(f"[voice] toggle failed: {type(exc).__name__}: {exc}")
 
     def _apply_voice_runtime_settings(self) -> None:
-        os.environ["VOLCENGINE_TTS_SPEAKER"] = self.voice_speaker_var.get().strip()
-        os.environ["DOUBAO_INPUT_MOD"] = self.voice_input_mod_var.get().strip()
-        os.environ["DOUBAO_END_SMOOTH_MS"] = self.voice_end_smooth_var.get().strip()
-        os.environ["DOUBAO_ENABLE_CUSTOM_VAD"] = "true" if self.voice_custom_vad_var.get() else "false"
-        os.environ["VOICE_VAD_SILENCE_MS"] = self.voice_vad_silence_var.get().strip()
-        os.environ["DOUBAO_BOT_NAME"] = "副驾语音网关"
-        os.environ["DOUBAO_SYSTEM_ROLE"] = (
-            "你是前台实时语音交互代理。你的职责仅限语音接入、简短确认和澄清。"
-            "凡涉及新事实、飞行状态、控制指令、执行结果，必须等待后台分析Agent确认后再回复。"
-            "在未确认前只允许回复笼统过渡语，不得编造参数、状态或执行结果。"
-        )
-        os.environ["DOUBAO_SPEAKING_STYLE"] = "语气简洁、专业、克制。优先使用短句确认，不扩展推断。"
+        self._sync_voice_env_from_vars()
         try:
             self.voice_config = VoiceConfig.from_env()
             if self.voice_session is not None and self.voice_ui_running:
                 self.voice_session.stop()
                 self.voice_session = select_and_start_voice_session(self.voice_config, self.voice, log_fn=self._log_terminal)
-            self._set_status("Voice settings applied")
+            self._apply_voice_session_runtime_flags()
+            self._refresh_voice_hint_text()
+            if self._hotkey_listener is None:
+                self._bind_tk_push_to_talk_fallback()
+            self._set_status(self._voice_text("voice_settings_applied"))
             self._log_terminal(
                 "[voice_settings] "
                 + json.dumps(
@@ -469,13 +721,56 @@ class ExternalAgentChatApp:
                         "end_smooth_ms": os.environ.get("DOUBAO_END_SMOOTH_MS"),
                         "custom_vad": os.environ.get("DOUBAO_ENABLE_CUSTOM_VAD"),
                         "vad_silence_ms": os.environ.get("VOICE_VAD_SILENCE_MS"),
+                        "ptt_key": os.environ.get("VOICE_PTT_KEY"),
                     },
                     ensure_ascii=False,
                 )
             )
         except Exception as exc:
-            self._set_status(f"Apply voice failed: {type(exc).__name__}")
+            self._set_status(self._voice_text("voice_apply_failed").format(error=type(exc).__name__))
             self._log_terminal(f"[voice_settings] apply failed: {type(exc).__name__}: {exc}")
+
+    def _sync_voice_env_from_vars(self) -> None:
+        os.environ["VOLCENGINE_TTS_SPEAKER"] = self.voice_speaker_var.get().strip()
+        os.environ["DOUBAO_INPUT_MOD"] = self.voice_input_mod_var.get().strip()
+        os.environ["DOUBAO_END_SMOOTH_MS"] = self.voice_end_smooth_var.get().strip()
+        os.environ["DOUBAO_ENABLE_CUSTOM_VAD"] = "true" if self.voice_custom_vad_var.get() else "false"
+        os.environ["VOICE_VAD_SILENCE_MS"] = self.voice_vad_silence_var.get().strip()
+        os.environ["VOICE_UI_LANGUAGE"] = self.voice_ui_language_var.get().strip()
+        os.environ["VOICE_REPLY_LANGUAGE"] = self.voice_reply_language_var.get().strip()
+        os.environ["VOICE_PTT_KEY"] = self.voice_ptt_key_var.get().strip()
+        os.environ["DOUBAO_BOT_NAME"] = "副驾语音网关"
+        system_role_map = {
+            "zh": (
+                "你是前台实时语音交互代理。你的职责仅限语音接入、简短确认和澄清。"
+                "凡涉及新事实、飞行状态、控制指令、执行结果，必须等待后台分析Agent确认后再回复。"
+                "在未确认前只允许回复笼统过渡语，不得编造参数、状态或执行结果。"
+            ),
+            "en": (
+                "You are the front-end realtime voice gateway. Your job is limited to listening, brief acknowledgment, and clarification. "
+                "Any new fact, flight state, control instruction, or execution result must wait for backend agent confirmation. "
+                "Before confirmation, only give short transition phrases and never invent parameters, state, or results."
+            ),
+        }
+        os.environ["DOUBAO_SYSTEM_ROLE"] = system_role_map.get(self.voice_ui_language_var.get().strip(), system_role_map["zh"])
+        speech_style_map = {
+            "zh": "语气简洁、专业、克制。优先使用短句确认，不扩展推断。",
+            "en": "Concise, professional, and restrained. Prefer short confirmations and avoid speculation.",
+        }
+        os.environ["DOUBAO_SPEAKING_STYLE"] = speech_style_map.get(self.voice_ui_language_var.get().strip(), speech_style_map["zh"])
+
+    def _apply_voice_session_runtime_flags(self) -> None:
+        if self.voice_session is None:
+            return
+        try:
+            self.voice_session.set_push_to_talk(self._is_push_to_talk_mode())
+            self.voice_session.set_voice_reply_language(self.voice_reply_language_var.get().strip())
+            self.voice_session.set_ptt_key(self.voice_ptt_key_var.get().strip())
+        except Exception as exc:
+            self._log_terminal(f"[voice_settings] runtime flag apply failed: {type(exc).__name__}: {exc}")
+
+    def _is_push_to_talk_mode(self) -> bool:
+        return self.voice_input_mod_var.get().strip().lower() == "push_to_talk"
 
     @staticmethod
     def _log_terminal(message: str) -> None:
@@ -492,29 +787,43 @@ class ExternalAgentChatApp:
             "finished_at": job.finished_at,
         }
         self._log_terminal("[bg_tool_done] " + json.dumps(payload, ensure_ascii=False))
-        summary = self._format_bg_job_summary(job)
+        summary = self._format_bg_job_summary(job, lang=self._current_voice_lang())
         with self._bg_summary_lock:
             self._pending_bg_summaries.append(summary)
 
     @staticmethod
-    def _format_bg_job_summary(job: BackgroundToolJob) -> str:
+    def _format_bg_job_summary(job: BackgroundToolJob, *, lang: str = "zh") -> str:
         if job.result is None:
+            if lang == "en":
+                return f"{job.tool_name} background task finished without a result."
             return f"{job.tool_name} 后台任务结束，但未返回结果。"
         ok = bool(job.result.get("ok"))
         if job.tool_name == "set_target_pitch_deg":
             target = ExternalAgentChatApp._format_spoken_number(job.result.get("target_pitch_deg"), decimals=1)
             final = ExternalAgentChatApp._format_spoken_number(job.result.get("final_pitch_deg"), decimals=1)
+            if lang == "en":
+                if ok:
+                    return f"Backend complete: pitch target {target} degrees reached, current pitch about {final} degrees."
+                return f"Backend finished: pitch target {target} degrees did not converge in time, current pitch about {final} degrees."
             if ok:
                 return f"后台执行完成：俯仰目标 {target}° 已达到，当前约 {final}°。"
             return f"后台执行结束：俯仰目标 {target}° 未在时限内收敛，当前约 {final}°。"
         if job.tool_name == "turn_to_heading":
             target = ExternalAgentChatApp._format_spoken_number(job.result.get("target_heading_deg"), decimals=0)
             final = ExternalAgentChatApp._format_spoken_number(job.result.get("final_heading_deg"), decimals=0)
+            if lang == "en":
+                if ok:
+                    return f"Backend complete: heading target {target} degrees reached, current heading about {final} degrees."
+                return f"Backend finished: heading target {target} degrees did not converge in time, current heading about {final} degrees."
             if ok:
                 return f"后台执行完成：航向目标 {target}° 已达到，当前约 {final}°。"
             return f"后台执行结束：航向目标 {target}° 未在时限内收敛，当前约 {final}°。"
         if ok:
+            if lang == "en":
+                return f"Backend complete: {job.tool_name} succeeded."
             return f"后台执行完成：{job.tool_name} 成功。"
+        if lang == "en":
+            return f"Backend finished: {job.tool_name} failed ({job.result.get('error', 'unknown_error')})."
         return f"后台执行结束：{job.tool_name} 失败（{job.result.get('error', 'unknown_error')}）。"
 
     def _drain_bg_summaries(self) -> list[str]:
@@ -548,9 +857,9 @@ class ExternalAgentChatApp:
         system = (
             "你是 X-Plane 11 的副驾驶助手。\n"
             "你收到了一条监测系统主动触发的异常事件。\n"
-            "Reply in the same language as the pilot's latest message in this conversation.\n"
-            "只返回 JSON，且必须包含 reply 与 overlay 两个字段。\n"
-            "reply：简洁告警 + 当前建议动作。\n"
+            "Reply with both Chinese and English content.\n"
+            "Only return JSON, and it must contain reply and overlay.\n"
+            "reply: a concise bilingual alert plus the current recommended action.\n"
             "overlay：一句简短告警（最多90字符）。"
         )
         payload = {
@@ -603,17 +912,27 @@ class ExternalAgentChatApp:
 
     @staticmethod
     def _format_proactive_exec_summary(exec_result: dict[str, Any] | None) -> str:
+        return ExternalAgentChatApp._format_proactive_exec_summary_for_lang(exec_result, lang="zh")
+
+    @staticmethod
+    def _format_proactive_exec_summary_for_lang(exec_result: dict[str, Any] | None, *, lang: str) -> str:
         if not exec_result:
-            return "未执行自动缓解动作。"
+            return "No automatic mitigation action was executed." if lang == "en" else "未执行自动缓解动作。"
         if exec_result.get("ok"):
             executed = exec_result.get("executed") or []
             if executed:
-                return "已执行自动缓解动作：" + "、".join(map(str, executed)) + "。"
-            return "已触发自动缓解流程。"
+                joined = "、".join(map(str, executed))
+                if lang == "en":
+                    return f"Automatic mitigation executed: {joined}."
+                return "已执行自动缓解动作：" + joined + "。"
+            return "Automatic mitigation has started." if lang == "en" else "已触发自动缓解流程。"
         violations = exec_result.get("guard_violations") or []
         if violations:
-            return "自动缓解动作被安全规则拦截：" + "；".join(map(str, violations)) + "。"
-        return "自动缓解动作执行失败。"
+            joined = "；".join(map(str, violations))
+            if lang == "en":
+                return f"Automatic mitigation was blocked by safety rules: {joined}."
+            return "自动缓解动作被安全规则拦截：" + joined + "。"
+        return "Automatic mitigation failed." if lang == "en" else "自动缓解动作执行失败。"
 
     @staticmethod
     def _looks_english(text: str) -> bool:
@@ -623,7 +942,8 @@ class ExternalAgentChatApp:
         cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff")
         return letters > 12 and cjk == 0
 
-    def _fallback_cn_proactive_reply(self, event: ProactiveEvent) -> tuple[str, str]:
+    @staticmethod
+    def _fallback_cn_proactive_reply(event: ProactiveEvent) -> tuple[str, str]:
         metrics = event.key_metrics or {}
         phase = event.phase
         risk = event.event_type
@@ -645,6 +965,61 @@ class ExternalAgentChatApp:
             )
             overlay = "主动告警：检测到异常风险。"
         return reply, overlay[:90]
+
+    def _build_proactive_bilingual_reply(self, event: ProactiveEvent, proactive_exec: dict[str, Any] | None) -> tuple[str, str, str]:
+        exec_cn = ExternalAgentChatApp._format_proactive_exec_summary_for_lang(proactive_exec, lang="zh")
+        exec_en = ExternalAgentChatApp._format_proactive_exec_summary_for_lang(proactive_exec, lang="en")
+        cn_core, overlay = ExternalAgentChatApp._fallback_cn_proactive_reply(event)
+        risk = event.event_type
+        phase = event.phase
+        metrics = event.key_metrics or {}
+        airspeed = metrics.get("airspeed_kts")
+        vvi = metrics.get("vertical_speed_fpm")
+        if risk == "stall_risk":
+            en_core = f"Stall risk detected (phase: {phase}). Add thrust and lower the nose slightly to recover airspeed."
+        elif risk == "overspeed_risk":
+            en_core = f"Overspeed risk detected (phase: {phase}). Reduce thrust and deploy speedbrake as needed."
+        elif risk == "unstable_approach":
+            en_core = f"Unstable approach detected (phase: {phase}, V/S={vvi} fpm). Stabilize attitude first, then correct the descent path."
+        else:
+            en_core = (
+                f"An abnormal risk was detected ({risk}, phase: {phase}, airspeed={airspeed} kt). "
+                "Check attitude and thrust immediately, then stabilize the aircraft."
+            )
+        if exec_cn:
+            cn_core = exec_cn + "\n" + cn_core
+        if exec_en:
+            en_core = exec_en + " " + en_core
+        return f"中文：{cn_core}", f"English: {en_core}", overlay
+
+    def _build_proactive_voice_alert(self, event: ProactiveEvent, proactive_exec: dict[str, Any] | None, *, lang: str) -> str:
+        metrics = event.key_metrics or {}
+        phase = event.phase
+        risk = event.event_type
+        airspeed = ExternalAgentChatApp._format_spoken_number(metrics.get("airspeed_kts"), decimals=0)
+        vvi = ExternalAgentChatApp._format_spoken_number(metrics.get("vertical_speed_fpm"), decimals=0)
+        exec_text = ExternalAgentChatApp._format_proactive_exec_summary_for_lang(proactive_exec, lang=lang)
+        if lang == "en":
+            if risk == "stall_risk":
+                core = f"Stall risk detected in {phase}. Add thrust and lower the nose slightly to recover airspeed."
+            elif risk == "overspeed_risk":
+                core = f"Overspeed risk detected in {phase}. Reduce thrust and deploy speedbrake as needed."
+            elif risk == "unstable_approach":
+                core = f"Unstable approach detected in {phase}. Stabilize attitude first, then correct the descent path."
+            else:
+                core = f"Abnormal risk detected in {phase}. Airspeed about {airspeed} knots. Check attitude and thrust now."
+        else:
+            if risk == "stall_risk":
+                core = f"检测到失速风险，阶段 {phase}。请立即加油门并轻微下俯，恢复空速。"
+            elif risk == "overspeed_risk":
+                core = f"检测到超速风险，阶段 {phase}。请立即减油门，并按需放出速度刹车。"
+            elif risk == "unstable_approach":
+                core = f"检测到进近不稳定，阶段 {phase}，垂直速度约 {vvi}。请先稳住姿态，再修正下滑率。"
+            else:
+                core = f"检测到异常风险，阶段 {phase}，空速约 {airspeed} 节。请立即检查姿态与推力。"
+        if exec_text:
+            return f"{exec_text} {core}" if lang == "en" else f"{exec_text}{core}"
+        return core
 
     def _run_proactive_worker(self) -> None:
         while not self._stop_background.is_set():
@@ -678,13 +1053,15 @@ class ExternalAgentChatApp:
                 reply, overlay = parse_agent_payload(content)
                 if self._looks_english(reply):
                     reply, overlay = self._fallback_cn_proactive_reply(event)
-                exec_summary = self._format_proactive_exec_summary(proactive_exec)
-                reply = exec_summary + "\n" + reply
+                reply_cn, reply_en, overlay = self._build_proactive_bilingual_reply(event, proactive_exec)
+                reply = reply_cn + "\n" + reply_en
                 self._send_overlay_to_plugin(overlay)
                 self.last_llm_ok_at = time.time()
                 self.last_llm_error = None
                 self.root.after(0, lambda: self._append_chat("Agent", reply))
                 self.root.after(0, lambda: self._set_status(f"主动告警：{overlay}"))
+                voice_alert = self._build_proactive_voice_alert(event, proactive_exec, lang=self._current_voice_lang())
+                self.root.after(0, lambda text=voice_alert: self._speak_backend_result(text))
                 self._log_terminal(f"[proactive_reply] {reply}")
             except Exception as exc:
                 err = f"{type(exc).__name__}: {exc}"
@@ -693,20 +1070,6 @@ class ExternalAgentChatApp:
             finally:
                 self.proactive_inflight = False
                 self.proactive_events.task_done()
-
-    def _on_send(self, event=None) -> None:
-        prompt = self.input_text.get("1.0", tk.END).strip()
-        if not prompt:
-            return
-        self._submit_user_prompt(prompt, source="text_input")
-
-    def _on_enter_send(self, event=None):
-        self._on_send()
-        return "break"
-
-    @staticmethod
-    def _on_shift_enter(event=None):
-        return None
 
     def _build_state_context(self) -> dict[str, Any]:
         # 兼容无样本场景，确保提示词始终有稳定结构
@@ -727,11 +1090,28 @@ class ExternalAgentChatApp:
         win10 = self.monitor.get_window(10.0)
         win30 = self.monitor.get_window(30.0)
         situation = self.situation_engine.infer(latest, win10, win30)
-        return {
+        context = {
             "available": True,
             "error": self.monitor.get_last_error(),
             **situation.to_prompt_dict(),
         }
+        context["workflow"] = self.workflow_engine.infer_report(situation, latest).to_prompt_dict()
+        return context
+
+    def _update_workflow_bar(self, workflow: dict[str, Any] | None) -> None:
+        if self.workflow_stage_var is None or self.workflow_step_var is None or self.workflow_next_var is None:
+            return
+        if not isinstance(workflow, dict):
+            self.workflow_stage_var.set("SOP Stage: unavailable")
+            self.workflow_step_var.set("Current Step: unavailable")
+            self.workflow_next_var.set("Next: unavailable")
+            return
+        stage = str(workflow.get("stage_title") or workflow.get("stage_id") or "unknown")
+        step = str(workflow.get("active_step_title") or "stage complete")
+        next_stage = str(workflow.get("next_stage_title") or workflow.get("next_stage_id") or "none")
+        self.workflow_stage_var.set(f"SOP Stage: {stage}")
+        self.workflow_step_var.set(f"Current Step: {step}")
+        self.workflow_next_var.set(f"Next: {next_stage}")
 
     def _build_strategy_context(self) -> dict[str, Any]:
         with self._strategy_lock:
@@ -744,19 +1124,27 @@ class ExternalAgentChatApp:
     def _build_messages(self, user_prompt: str, *, fast_decision: FastPathDecision | None = None) -> list[dict[str, Any]]:
         # 构建首轮消息：系统约束 + 状态上下文 + 历史对话 + 当前输入
         state_context = self._build_state_context()
+        lang = self._current_voice_lang()
         system = (
             "You are an aviation co-pilot assistant for X-Plane 11.\n"
             "You can use tools to read or control aircraft state.\n"
             "Always call get_flight_state first before control tools when safety context is unclear.\n"
-            "Reply in the same language as the user's latest message.\n"
-            "For target attitude request (e.g., pitch angle in degrees), use set_target_pitch_deg.\n"
-            "For target heading request (e.g., turn west/east/north/south or heading number), use turn_to_heading.\n"
-            "set_pitch_cmd/set_roll_cmd/set_rudder_cmd are raw control-input tools, not target-setting tools.\n"
-            "After all needed tools are done, return JSON only with exactly two fields:\n"
-            "reply: detailed response for external chat UI.\n"
-            "overlay: one short sentence (max 90 chars) for in-sim overlay.\n"
-            "When giving advice, use this format: action + one-sentence reason.\n"
-            "Never suggest takeoff actions when phase is not ground_hold or takeoff_roll."
+            + self._build_sop_prompt_section()
+            + (
+                "Respond in English. Keep wording concise, operational, and directly usable by the pilot.\n"
+                if lang == "en"
+                else "使用中文回复。措辞简洁、专业、面向座舱操作。\n"
+            )
+            + (
+                "For target attitude request (e.g., pitch angle in degrees), use set_target_pitch_deg.\n"
+                "For target heading request (e.g., turn west/east/north/south or heading number), use turn_to_heading.\n"
+                "set_pitch_cmd/set_roll_cmd/set_rudder_cmd are raw control-input tools, not target-setting tools.\n"
+                "After all needed tools are done, return JSON only with exactly two fields:\n"
+                "reply: detailed response for external chat UI.\n"
+                "overlay: one short sentence (max 90 chars) for in-sim overlay.\n"
+                "When giving advice, use this format: action + one-sentence reason.\n"
+                "Never suggest takeoff actions when phase is not ground_hold or takeoff_roll."
+            )
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": system}]
         if fast_decision is not None:
@@ -789,12 +1177,19 @@ class ExternalAgentChatApp:
                     "confidence": state_context.get("confidence"),
                     "evidence": state_context.get("evidence"),
                     "risks": state_context.get("risks"),
+                    "workflow": state_context.get("workflow"),
                     "error": state_context.get("error"),
                 },
                 ensure_ascii=False,
             )
         )
         return msgs
+
+    def _build_sop_prompt_section(self) -> str:
+        summary = self.sop_policy.prompt_summary()
+        if not summary:
+            return ""
+        return summary + "\n"
 
     def _rewrite_tool_call_by_intent(self, user_prompt: str, name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any], str | None]:
         text = (user_prompt or "").strip().lower()
@@ -810,13 +1205,66 @@ class ExternalAgentChatApp:
             return "turn_to_heading", {"heading_deg": float(target_heading)}, "raw heading input rewritten to target heading tool"
         return name, args, None
 
-    def _run_fast_then_slow_turn(self, user_prompt: str, source: str = "text_input") -> None:
+    @staticmethod
+    def _format_state_result_en(result: dict[str, Any]) -> str:
+        state = result.get("state") or {}
+        latest = state.get("latest") or {}
+        risks = state.get("risks") or []
+        risk_text = "no obvious risk" if not risks else "; ".join(map(str, risks))
+        return (
+            f"Phase: {state.get('phase', 'unknown')} | Confidence: {float(state.get('confidence') or 0.0):.2f} | "
+            f"Airspeed: {ExternalAgentChatApp._format_spoken_number(latest.get('airspeed_kts'), decimals=0)} kt | "
+            f"Altitude: {ExternalAgentChatApp._format_spoken_number(latest.get('altitude_ft'), decimals=0)} ft | "
+            f"Vertical speed: {ExternalAgentChatApp._format_spoken_number(latest.get('vertical_speed_fpm'), decimals=0)} fpm | "
+            f"Risks: {risk_text}"
+        )
+
+    @staticmethod
+    def _format_fast_target_result_en(tool_result: dict[str, Any] | None) -> str:
+        if not isinstance(tool_result, dict):
+            return ""
+        results = tool_result.get("results")
+        if not isinstance(results, list):
+            return ""
+        parts: list[str] = []
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            tool = str(item.get("tool") or "")
+            result = item.get("result") if isinstance(item.get("result"), dict) else {}
+            ok = bool(result.get("ok"))
+            if tool == "turn_to_heading":
+                target = ExternalAgentChatApp._format_spoken_number(result.get("target_heading_deg"), decimals=0)
+                current = ExternalAgentChatApp._format_spoken_number(result.get("final_heading_deg"), decimals=0)
+                if ok:
+                    parts.append(f"Heading target reached (target {target} degrees, current {current} degrees)")
+                else:
+                    parts.append(f"Heading target did not converge in time (target {target} degrees, current {current} degrees)")
+            elif tool == "set_target_pitch_deg":
+                target = ExternalAgentChatApp._format_spoken_number(result.get("target_pitch_deg"), decimals=2)
+                current = ExternalAgentChatApp._format_spoken_number(result.get("final_pitch_deg"), decimals=2)
+                if ok:
+                    parts.append(f"Pitch target reached (target {target} degrees, current {current} degrees)")
+                else:
+                    parts.append(f"Pitch target did not converge in time (target {target} degrees, current {current} degrees)")
+        return "; ".join(parts) + "." if parts else ""
+
+    @staticmethod
+    def _format_fast_control_result_en(tool_result: dict[str, Any] | None) -> str:
+        if not isinstance(tool_result, dict):
+            return ""
+        executed = tool_result.get("executed") or []
+        if not executed:
+            return ""
+        return "Executed: " + "; ".join(map(str, executed)) + "."
+
+    def _run_fast_then_slow_turn(self, user_prompt: str, source: str = "voice_input") -> None:
         t0 = time.perf_counter()
         fast_decision: FastPathDecision | None = None
         try:
             self.fast_inflight = True
-            self.voice.transition(VoiceEventType.TURN_END, {"source": "text_input"})
-            fast_decision = self.fast_router.route(user_prompt)
+            self.voice.transition(VoiceEventType.TURN_END, {"source": source})
+            fast_decision = self.fast_router.route(user_prompt, lang=self._current_voice_lang())
             if fast_decision is not None:
                 show_now = self._show_backend_agent_reply or (source == "voice_input" and self._show_backend_reply_for_voice_tasks)
                 if show_now:
@@ -851,15 +1299,14 @@ class ExternalAgentChatApp:
             self._log_terminal(f"[fast/slow error] {err}\n{tb}")
             self.last_llm_error = err
             if self._show_backend_agent_reply:
-                self.root.after(0, lambda: self._append_chat("Agent", "处理失败，请稍后重试。"))
+                self.root.after(0, lambda: self._append_chat("Agent", "Processing failed. Please try again later." if self._current_ui_lang() == "en" else "处理失败，请稍后重试。"))
             self.root.after(0, lambda: self._set_status("Failed"))
             self.voice.transition(VoiceEventType.SILENCE_TIMEOUT, {"reason": "error"})
         finally:
             self.fast_inflight = False
-            self.root.after(0, lambda: self.send_button.configure(state=tk.NORMAL))
             self.root.after(0, self._drain_pending_voice_prompt)
 
-    def _run_slow_turn(self, user_prompt: str, fast_decision: FastPathDecision | None = None, *, source: str = "text_input") -> None:
+    def _run_slow_turn(self, user_prompt: str, fast_decision: FastPathDecision | None = None, *, source: str = "voice_input") -> None:
         t0 = time.perf_counter()
         try:
             self.llm_inflight = True
@@ -868,10 +1315,14 @@ class ExternalAgentChatApp:
             bg_updates = self._drain_bg_summaries()
             final_reply = reply
             if async_jobs:
-                running_text = "、".join(async_jobs[:3])
-                final_reply += f"\n已在后台持续执行：{running_text}。"
+                running_text = ", ".join(async_jobs[:3])
+                if self._current_voice_lang() == "en":
+                    final_reply += f"\nStill running in the background: {running_text}."
+                else:
+                    final_reply += f"\n已在后台持续执行：{running_text}。"
             if bg_updates:
-                final_reply += "\n后台结果简报：" + " ".join(bg_updates[:2])
+                label = "Backend result brief: " if self._current_voice_lang() == "en" else "后台结果简报："
+                final_reply += "\n" + label + " ".join(bg_updates[:2])
 
             self.state.append("assistant", final_reply)
             self._send_overlay_to_plugin(overlay)
@@ -895,12 +1346,11 @@ class ExternalAgentChatApp:
             self._log_terminal(f"[LLM error] {err}\n{tb}")
             self.last_llm_error = err
             if self._show_backend_agent_reply:
-                self.root.after(0, lambda: self._append_chat("Agent", "模型响应失败，请重试。"))
+                self.root.after(0, lambda: self._append_chat("Agent", "Model response failed. Please try again." if self._current_ui_lang() == "en" else "模型响应失败，请重试。"))
             self.root.after(0, lambda: self._set_status("Failed"))
             self.voice.transition(VoiceEventType.SILENCE_TIMEOUT, {"reason": "slow_path_error"})
         finally:
             self.llm_inflight = False
-            self.root.after(0, lambda: self.send_button.configure(state=tk.NORMAL))
 
     def _run_llm_with_tools(self, user_prompt: str, *, fast_decision: FastPathDecision | None = None) -> tuple[str, str, list[str], list[str]]:
         messages = self._build_messages(user_prompt, fast_decision=fast_decision)
@@ -1000,9 +1450,22 @@ class ExternalAgentChatApp:
 
         raise RuntimeError("Tool-call loop exceeded max rounds without final assistant JSON output.")
 
+    @staticmethod
+    def _truncate_utf8_safe(text: str, max_bytes: int) -> tuple[str, bool]:
+        if max_bytes <= 0:
+            return "", bool(text)
+        encoded = text.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return text, False
+        truncated = encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+        return truncated, True
+
     def _send_overlay_to_plugin(self, overlay: str) -> None:
         msg = overlay.replace("\r", " ").replace("\n", " ").strip()
-        wire = f"AGENT|{msg}"[:380]
+        payload, truncated = self._truncate_utf8_safe(msg, 1800 - len("AGENT|"))
+        if truncated:
+            self._log_terminal(f"[plugin_overlay_truncated] original_bytes={len(msg.encode('utf-8'))} max_bytes={1800 - len('AGENT|')}")
+        wire = f"AGENT|{payload}"
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.sendto(wire.encode("utf-8"), (self.plugin_host, self.plugin_port))
@@ -1088,13 +1551,14 @@ class ExternalAgentChatApp:
             self.status_var.set(base_status)
 
     def run(self) -> None:
-        self._append_chat("Agent", "Co-Pilot 已就绪，请输入指令。")
+        key = self.voice_ptt_key_var.get().strip().upper() or "F12"
+        self._append_chat("Agent", self._voice_text("ready_message").format(key=key))
         if self.voice_config.enabled:
             self.voice_ui_running = self.voice_session is not None
             if self.voice_ui_running:
-                self.voice_button.configure(text="Voice Stop")
+                self.voice_button.configure(text=self._voice_text("voice_stop"))
             else:
-                self.voice_button.configure(text="Voice Start")
+                self.voice_button.configure(text=self._voice_text("voice_start"))
         self.root.mainloop()
 
     def _on_close(self) -> None:
@@ -1125,6 +1589,7 @@ class ExternalAgentChatApp:
                         self._strategy_delta = delta
                         self._strategy_version += 1
                         self._strategy_updated_at = time.time()
+                self.root.after(0, lambda workflow=state_context.get("workflow"): self._update_workflow_bar(workflow))
             except Exception as exc:
                 self._log_terminal(f"[strategy_worker] {type(exc).__name__}: {exc}")
             self._stop_strategy.wait(interval_ms / 1000.0)
@@ -1160,6 +1625,8 @@ class ExternalAgentChatApp:
         if final and (final != self._voice_final_seen or final_role != self._voice_final_seen_role):
             self._voice_final_seen = final
             self._voice_final_seen_role = final_role
+            if final_role != "agent":
+                _log_dialogue("pilot", final, source="voice_asr")
             if final_role == "agent":
                 if self._is_meaningful_agent_voice_text(final):
                     self._log_terminal(f"[voice_tts_transcript] {final}")
@@ -1177,16 +1644,13 @@ class ExternalAgentChatApp:
         if not clean:
             return
         self.voice.transition(VoiceEventType.USER_SPEAKING, {"source": source})
-        if source == "text_input":
-            self.input_text.delete("1.0", tk.END)
-        self._append_chat("Pilot [voice]" if source == "voice_input" else "Pilot", clean)
+        self._append_chat("Pilot [voice]", clean)
         self.state.append("user", clean)
         if source == "voice_input":
-            self._set_status("Processing voice command via backend agent...")
+            self._set_status(self._voice_text("voice_backend_processing"))
             self._log_terminal(f"[voice_backend_dispatch] {clean}")
         else:
-            self._set_status("Processing...")
-        self.send_button.configure(state=tk.DISABLED)
+            self._set_status(self._voice_text("processing"))
         threading.Thread(target=self._run_fast_then_slow_turn, args=(clean, source), daemon=True).start()
 
     def _maybe_submit_voice_final(self, final_text: str) -> bool:
@@ -1357,7 +1821,7 @@ class ExternalAgentChatApp:
 
     def _speak_backend_result(self, text: str) -> None:
         """Convert backend result into pilot-friendly speech and send ChatTTSText."""
-        playback_text = self._build_voice_playback_text(text)
+        playback_text = self._build_voice_playback_text(text, lang=self._current_voice_lang())
         if not playback_text:
             return
         if playback_text != self._voice_playback_text_last:
@@ -1371,31 +1835,156 @@ class ExternalAgentChatApp:
             except Exception as exc:
                 self._log_terminal(f"[voice_tts] ChatTTSText failed: {type(exc).__name__}: {exc}")
         if spoken:
-            self._set_status("TTS Playback: backend result queued")
+            self._set_status(self._voice_text("tts_queued"))
         else:
-            self._set_status("TTS Playback unavailable; backend result shown in UI")
+            self._set_status(self._voice_text("tts_unavailable"))
 
     @staticmethod
-    def _build_voice_playback_text(text: str) -> str:
+    def _build_voice_playback_text(text: str, *, lang: str = "zh") -> str:
         """Sanitize backend text for speech without changing auditable Backend UI text."""
         clean = re.sub(r"\s+", " ", (text or "").strip())
         if not clean:
             return ""
         clean = re.sub(r"\boverlay\s*[:：]\s*[^。！？.!?]*(?:[。！？.!?]|$)", "", clean, flags=re.IGNORECASE).strip()
-        clean = re.sub(r"已在后台持续执行\s*[:：]\s*[^。！？.!?]*(?:[。！？.!?]|$)", "后台控制已接收，正在持续执行。", clean).strip()
-        clean = re.sub(r"\b[a-zA-Z_]+\s*\(job=[^)]+\)", "后台任务", clean)
-        clean = re.sub(r"\bjob=[0-9a-fA-F-]+\b", "后台任务", clean)
+        translated = ExternalAgentChatApp._translate_backend_voice_summary(clean, lang=lang)
+        if translated:
+            return translated
+        running_text = "Backend control accepted and still running." if lang == "en" else "后台控制已接收，正在持续执行。"
+        task_text = "background task" if lang == "en" else "后台任务"
+        clean = re.sub(r"已在后台持续执行\s*[:：]\s*[^。！？.!?]*(?:[。！？.!?]|$)", running_text, clean).strip()
+        clean = re.sub(r"\b[a-zA-Z_]+\s*\(job=[^)]+\)", task_text, clean)
+        clean = re.sub(r"\bjob(?:_id)?\s*[:=]\s*[0-9a-fA-F-]+\b", "", clean)
+        clean = re.sub(r"\bjob(?:_id)?\s*[:=]\s*[\w-]+\b", "", clean, flags=re.IGNORECASE)
         clean = ExternalAgentChatApp._round_long_numbers_for_voice(clean)
         clean = re.sub(r"\s+", " ", clean).strip()
-        state_summary = ExternalAgentChatApp._build_state_voice_summary(clean)
+        state_summary = ExternalAgentChatApp._build_state_voice_summary(clean, lang=lang)
         if state_summary:
             return state_summary
-        if len(clean) <= 220:
+        return ExternalAgentChatApp._build_general_voice_summary(clean, lang=lang)
+
+    @staticmethod
+    def _build_list_voice_summary(text: str, *, lang: str) -> str:
+        items = [
+            item.strip(" -:：;；,.，。")
+            for item in re.findall(r"(?:^|\s)\d+\.\s*(.*?)(?=\s+\d+\.|$)", text)
+            if item.strip(" -:：;；,.，。")
+        ]
+        if len(items) < 2:
+            return ""
+        compact_items = []
+        for item in items[:4]:
+            item = re.sub(r"\*\*", "", item)
+            item = re.sub(r"\s+", " ", item).strip()
+            sentence = ExternalAgentChatApp._split_voice_sentences(item)[0] if item else ""
+            compact_items.append(ExternalAgentChatApp._trim_voice_text(sentence, 70, lang=lang))
+        if lang == "en":
+            joined = "; ".join(compact_items)
+            suffix = f"; plus {len(items) - len(compact_items)} more." if len(items) > len(compact_items) else "."
+            return f"Summary: {joined}{suffix}"
+        joined = "；".join(compact_items)
+        suffix = f"；另有 {len(items) - len(compact_items)} 项。" if len(items) > len(compact_items) else "。"
+        return f"简要播报：{joined}{suffix}"
+
+    @staticmethod
+    def _build_general_voice_summary(text: str, *, lang: str) -> str:
+        list_summary = ExternalAgentChatApp._build_list_voice_summary(text, lang=lang)
+        if list_summary:
+            return list_summary
+
+        if lang == "en":
+            english_match = re.search(r"\bEnglish\s*[:：]\s*(.+)$", text, flags=re.IGNORECASE)
+            if english_match:
+                text = english_match.group(1).strip()
+
+        sentences = ExternalAgentChatApp._split_voice_sentences(text)
+        if not sentences:
+            return ""
+
+        selected: list[str] = []
+        for sentence in sentences:
+            if re.fullmatch(r"\d+\.?", sentence.strip()):
+                continue
+            selected.append(ExternalAgentChatApp._trim_voice_text(sentence, 110, lang=lang))
+            if len(selected) >= 2:
+                break
+        if not selected:
+            selected = [ExternalAgentChatApp._trim_voice_text(text, 120, lang=lang)]
+
+        joined = "; ".join(selected) if lang == "en" else "；".join(selected)
+        max_len = 220 if lang == "en" else 160
+        if len(joined) > max_len:
+            joined = ExternalAgentChatApp._trim_voice_text(joined, max_len, lang=lang)
+        if lang == "en":
+            return f"Briefly: {joined}."
+        return f"简要播报：{joined}。"
+
+    @staticmethod
+    def _split_voice_sentences(text: str) -> list[str]:
+        clean = re.sub(r"\s+", " ", (text or "").strip())
+        if not clean:
+            return []
+        parts = re.findall(r".+?(?:[。！？!?]|(?<!\d)\.(?!\d)|$)", clean)
+        return [part.strip(" -:：;；,.，。") for part in parts if part.strip(" -:：;；,.，。")]
+
+    @staticmethod
+    def _trim_voice_text(text: str, limit: int, *, lang: str) -> str:
+        clean = re.sub(r"\s+", " ", (text or "").strip(" -:：;；,.，。"))
+        if len(clean) <= limit:
             return clean
-        sentence = re.split(r"(?<=[。！？.!?])", clean, maxsplit=1)[0].strip()
-        if 20 <= len(sentence) <= 220:
-            return sentence
-        return clean[:217].rstrip() + "..."
+        if lang == "en":
+            words = clean.split()
+            out = ""
+            for word in words:
+                candidate = word if not out else out + " " + word
+                if len(candidate) > max(limit - 3, 1):
+                    break
+                out = candidate
+            return (out or clean[: max(limit - 3, 1)].rstrip()) + "..."
+        return clean[: max(limit - 3, 1)].rstrip() + "..."
+
+    @staticmethod
+    def _translate_backend_voice_summary(text: str, *, lang: str) -> str:
+        if lang != "en":
+            return ""
+        state_summary = ExternalAgentChatApp._build_state_voice_summary(text, lang="en")
+        if state_summary:
+            return state_summary
+
+        heading = ExternalAgentChatApp._match_target_summary(text, label="航向目标", unit="degrees")
+        if heading:
+            target, current, reached = heading
+            if reached:
+                return f"Heading target reached: target {target} degrees, current heading about {current} degrees."
+            return f"Heading target did not converge in time: target {target} degrees, current heading about {current} degrees."
+
+        pitch = ExternalAgentChatApp._match_target_summary(text, label="俯仰目标", unit="degrees")
+        if pitch is None:
+            pitch = ExternalAgentChatApp._match_target_summary(text, label="仰角目标", unit="degrees")
+        if pitch:
+            target, current, reached = pitch
+            if reached:
+                return f"Pitch target reached: target {target} degrees, current pitch about {current} degrees."
+            return f"Pitch target did not converge in time: target {target} degrees, current pitch about {current} degrees."
+
+        if "状态读取失败" in text or "当前状态读取失败" in text:
+            return "Flight state read failed."
+        blocked = re.search(r"已阻止执行[:：]\s*([^。.!?]+)", text)
+        if blocked:
+            return f"Command blocked: {blocked.group(1).strip()}."
+        return ""
+
+    @staticmethod
+    def _match_target_summary(text: str, *, label: str, unit: str) -> tuple[str, str, bool] | None:
+        if label not in text:
+            return None
+        target_match = re.search(r"目标\s*([+-]?\d+(?:\.\d+)?)\s*°?", text)
+        current_match = re.search(r"当前(?:约)?\s*([+-]?\d+(?:\.\d+)?)\s*°?", text)
+        if not target_match or not current_match:
+            return None
+        target = ExternalAgentChatApp._format_spoken_number(target_match.group(1), decimals=0 if label == "航向目标" else 2)
+        current = ExternalAgentChatApp._format_spoken_number(current_match.group(1), decimals=0 if label == "航向目标" else 2)
+        reached = "已完成" in text or "已达到" in text
+        return target, current, reached
 
     @staticmethod
     def _round_long_numbers_for_voice(text: str) -> str:
@@ -1423,7 +2012,7 @@ class ExternalAgentChatApp:
         return text.rstrip("0").rstrip(".")
 
     @staticmethod
-    def _build_state_voice_summary(text: str) -> str:
+    def _build_state_voice_summary(text: str, *, lang: str = "zh") -> str:
         if "阶段" not in text or "空速" not in text or "高度" not in text:
             return ""
         phase = ExternalAgentChatApp._extract_labeled_value(text, "阶段")
@@ -1432,19 +2021,22 @@ class ExternalAgentChatApp:
         risk = ExternalAgentChatApp._extract_labeled_value(text, "风险")
         parts: list[str] = []
         if phase:
-            parts.append(f"当前{ExternalAgentChatApp._voice_phase_label(phase)}")
+            if lang == "en":
+                parts.append(f"currently {ExternalAgentChatApp._voice_phase_label(phase, lang=lang)}")
+            else:
+                parts.append(f"当前{ExternalAgentChatApp._voice_phase_label(phase, lang=lang)}")
         if speed is not None:
-            parts.append(f"空速约{speed:.0f}节")
+            parts.append(f"airspeed about {speed:.0f} knots" if lang == "en" else f"空速约{speed:.0f}节")
         if altitude is not None:
-            parts.append(f"高度约{altitude:.0f}英尺")
+            parts.append(f"altitude about {altitude:.0f} feet" if lang == "en" else f"高度约{altitude:.0f}英尺")
         if risk:
             if "无" in risk and "风险" in risk:
-                parts.append("未见明显风险")
+                parts.append("no obvious risk detected" if lang == "en" else "未见明显风险")
             else:
-                parts.append(f"风险提示：{risk}")
+                parts.append(f"risk note: {risk}" if lang == "en" else f"风险提示：{risk}")
         if not parts:
             return ""
-        return "，".join(parts) + "。"
+        return (", ".join(parts) + ".") if lang == "en" else ("，".join(parts) + "。")
 
     @staticmethod
     def _extract_labeled_value(text: str, label: str) -> str:
@@ -1462,8 +2054,18 @@ class ExternalAgentChatApp:
             return None
 
     @staticmethod
-    def _voice_phase_label(phase: str) -> str:
+    def _voice_phase_label(phase: str, *, lang: str = "zh") -> str:
         phase = phase.strip()
+        if lang == "en":
+            labels = {
+                "cruise": "in cruise",
+                "takeoff_roll": "in takeoff roll",
+                "climb": "in climb",
+                "approach": "on approach",
+                "landing_roll": "in landing roll",
+                "ground_hold": "holding on the ground",
+            }
+            return labels.get(phase, f"in phase {phase}")
         labels = {
             "cruise": "处于巡航阶段",
             "takeoff_roll": "处于起飞滑跑阶段",

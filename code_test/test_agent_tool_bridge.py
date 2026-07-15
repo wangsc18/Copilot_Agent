@@ -6,6 +6,9 @@ from dataclasses import dataclass
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from agent_core.copilot_core import Action, ActionPlan, ActionType, ControlMode, ExecResult, FlightSnapshot, GuardResult
+from agent_core.copilot_guard_executor import ActionGuard
+from agent_core.sop_policy import SopPolicy
+from agent_core.sop_workflow import SopWorkflowEngine
 from external_agent_chat_ui import AgentToolBridge
 
 
@@ -24,8 +27,11 @@ class FakeSituation:
 
 
 class StubSituationEngine:
+    def __init__(self, situation=None):
+        self.situation = situation
+
     def infer(self, latest, win10, win30):
-        return FakeSituation()
+        return self.situation or FakeSituation()
 
 
 class StubMonitor:
@@ -47,7 +53,7 @@ class StubGuard:
     def __init__(self, allow=True):
         self.allow = allow
 
-    def check(self, plan, latest):
+    def check(self, plan, latest, situation=None):
         if self.allow:
             return GuardResult(allowed=True, violations=[])
         return GuardResult(allowed=False, violations=["blocked_by_test_guard"])
@@ -89,11 +95,30 @@ class TestAgentToolBridge(unittest.TestCase):
             situation_engine=StubSituationEngine(),
             guard=StubGuard(allow=True),
             executor=StubExecutor(),
+            workflow_engine=SopWorkflowEngine(),
         )
         out = bridge.execute("get_flight_state", {})
         self.assertTrue(out["ok"])
         self.assertIn("state", out)
         self.assertEqual(out["state"]["phase"], "ground_hold")
+        self.assertIn("workflow", out["state"])
+
+    def test_workflow_gate_blocks_write_action(self):
+        workflow = SopWorkflowEngine()
+        workflow.state.stage_id = "before_takeoff"
+        snap = make_snapshot()
+        snap.flaps_ratio = 0.2
+        bridge = AgentToolBridge(
+            monitor=StubMonitor(latest=snap),
+            situation_engine=StubSituationEngine(),
+            guard=StubGuard(allow=True),
+            executor=StubExecutor(),
+            workflow_engine=workflow,
+        )
+        out = bridge.execute("set_throttle", {"value": 0.7})
+        self.assertFalse(out["ok"])
+        self.assertIn("workflow_gate_blocked", out["error"])
+        self.assertIn("workflow", out)
 
     def test_write_action_blocked_by_guard(self):
         bridge = AgentToolBridge(
@@ -177,6 +202,32 @@ class TestAgentToolBridge(unittest.TestCase):
         self.assertTrue(out["accepted"])
         self.assertEqual(out["mode"], "async")
         self.assertIn("job_id", out)
+
+    def test_sop_blocks_write_action_with_situation_context(self):
+        bridge = AgentToolBridge(
+            monitor=StubMonitor(latest=make_snapshot()),
+            situation_engine=StubSituationEngine(FakeSituation(risks=["overspeed_risk"])),
+            guard=ActionGuard(sop_policy=SopPolicy.default()),
+            executor=StubExecutor(),
+        )
+        out = bridge.execute("set_flaps", {"value": 0.5})
+        self.assertFalse(out["ok"])
+        self.assertFalse(out["guard_allowed"])
+        self.assertTrue(any("SOP blocks flap change" in item for item in out["guard_violations"]))
+
+    def test_sop_blocks_closed_loop_heading_delta(self):
+        snap = make_snapshot()
+        snap.heading_true_deg = 0.0
+        bridge = AgentToolBridge(
+            monitor=StubMonitor(latest=snap),
+            situation_engine=StubSituationEngine(),
+            guard=ActionGuard(sop_policy=SopPolicy.default()),
+            executor=StubExecutor(),
+        )
+        out = bridge.execute("turn_to_heading", {"heading_deg": 120.0})
+        self.assertFalse(out["ok"])
+        self.assertIn("sop_guard_blocked", out["error"])
+        self.assertTrue(any("large heading change" in item for item in out["guard_violations"]))
 
 
 if __name__ == "__main__":

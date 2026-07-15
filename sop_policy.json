@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "prompt_rules": [
+    "Treat the human pilot as pilot flying unless explicitly stated otherwise.",
+    "Before advising or executing aircraft control changes, consider current phase, risks, and latest flight state.",
+    "If a requested action conflicts with SOP, refuse execution briefly and state the SOP reason."
+  ],
+  "action_rules": {
+    "set_gear": {
+      "blocked_phases": ["takeoff_roll"],
+      "blocked_risks": ["unstable_approach"],
+      "message": "SOP blocks landing gear change in the current phase or risk state."
+    },
+    "set_flaps": {
+      "blocked_risks": ["overspeed_risk"],
+      "message": "SOP blocks flap change while overspeed risk is active."
+    },
+    "set_target_pitch_deg": {
+      "max_abs_value": 10.0,
+      "blocked_risks": ["stall_risk", "overspeed_risk"],
+      "message": "SOP blocks aggressive pitch target under current conditions."
+    },
+    "turn_to_heading": {
+      "max_heading_delta_deg": 45.0,
+      "blocked_risks": ["stall_risk", "unstable_approach"],
+      "message": "SOP blocks large heading change under current conditions."
+    }
+  }
+}

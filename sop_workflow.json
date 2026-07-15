@@ -1,0 +1,92 @@
+{
+  "version": 1,
+  "stages": [
+    {
+      "id": "ground_hold",
+      "title": "Ground / Preflight",
+      "entry_phase_hints": ["ground_hold"],
+      "next_stage": "before_takeoff",
+      "steps": [
+        { "id": "parking_brake_set", "title": "Parking brake set", "verification": "park_brake_set", "confirmation_required": false },
+        { "id": "flight_controls_check", "title": "Flight controls checked", "verification": "confirm", "confirmation_required": true },
+        { "id": "takeoff_briefing", "title": "Takeoff briefing complete", "verification": "confirm", "confirmation_required": true }
+      ]
+    },
+    {
+      "id": "before_takeoff",
+      "title": "Before Takeoff",
+      "entry_phase_hints": ["ground_hold"],
+      "next_stage": "takeoff_roll",
+      "steps": [
+        { "id": "flaps_set_takeoff", "title": "Flaps set for takeoff", "verification": "flaps_takeoff", "confirmation_required": false, "blocking_actions": ["set_throttle"] },
+        { "id": "trim_set", "title": "Trim set for takeoff", "verification": "confirm", "confirmation_required": true, "blocking_actions": ["set_throttle"] },
+        { "id": "runway_clearance_confirmed", "title": "Runway and takeoff clearance confirmed", "verification": "confirm", "confirmation_required": true, "blocking_actions": ["set_throttle", "release_brakes"] }
+      ]
+    },
+    {
+      "id": "takeoff_roll",
+      "title": "Takeoff Roll",
+      "entry_phase_hints": ["takeoff_roll"],
+      "next_stage": "initial_climb",
+      "steps": [
+        { "id": "takeoff_power_set", "title": "Takeoff power set", "verification": "throttle_takeoff", "confirmation_required": false },
+        { "id": "airspeed_alive", "title": "Airspeed alive", "verification": "airspeed_alive", "confirmation_required": false },
+        { "id": "positive_climb", "title": "Positive climb confirmed", "verification": "positive_climb", "confirmation_required": false, "blocking_actions": ["set_gear"] }
+      ]
+    },
+    {
+      "id": "initial_climb",
+      "title": "Initial Climb",
+      "entry_phase_hints": ["initial_climb"],
+      "next_stage": "cruise",
+      "steps": [
+        { "id": "gear_up_if_applicable", "title": "Gear up if applicable", "verification": "gear_up_or_fixed", "confirmation_required": false },
+        { "id": "climb_power_set", "title": "Climb power set", "verification": "confirm", "confirmation_required": true },
+        { "id": "climb_path_stable", "title": "Climb path stable", "verification": "stable_climb", "confirmation_required": false }
+      ]
+    },
+    {
+      "id": "cruise",
+      "title": "Cruise",
+      "entry_phase_hints": ["cruise"],
+      "next_stage": "approach",
+      "steps": [
+        { "id": "cruise_power_set", "title": "Cruise power set", "verification": "confirm", "confirmation_required": true },
+        { "id": "navigation_checked", "title": "Navigation checked", "verification": "confirm", "confirmation_required": true },
+        { "id": "descent_briefing", "title": "Descent and approach briefing complete", "verification": "confirm", "confirmation_required": true }
+      ]
+    },
+    {
+      "id": "approach",
+      "title": "Approach",
+      "entry_phase_hints": ["approach"],
+      "next_stage": "landing_roll",
+      "steps": [
+        { "id": "approach_briefing_complete", "title": "Approach briefing complete", "verification": "confirm", "confirmation_required": true, "blocking_actions": ["set_flaps", "set_gear"] },
+        { "id": "landing_gear_down", "title": "Landing gear down", "verification": "gear_down", "confirmation_required": false },
+        { "id": "landing_flaps_set", "title": "Landing flaps set", "verification": "flaps_landing", "confirmation_required": false },
+        { "id": "stable_approach", "title": "Stable approach confirmed", "verification": "stable_approach", "confirmation_required": false }
+      ]
+    },
+    {
+      "id": "landing_roll",
+      "title": "Landing Roll",
+      "entry_phase_hints": ["landing_roll"],
+      "next_stage": "after_landing",
+      "steps": [
+        { "id": "aircraft_decelerating", "title": "Aircraft decelerating", "verification": "decelerating_on_ground", "confirmation_required": false },
+        { "id": "runway_vacated", "title": "Runway vacated", "verification": "confirm", "confirmation_required": true }
+      ]
+    },
+    {
+      "id": "after_landing",
+      "title": "After Landing",
+      "entry_phase_hints": ["ground_hold"],
+      "next_stage": null,
+      "steps": [
+        { "id": "flaps_retracted", "title": "Flaps retracted", "verification": "flaps_up", "confirmation_required": false },
+        { "id": "after_landing_checklist", "title": "After landing checklist complete", "verification": "confirm", "confirmation_required": true }
+      ]
+    }
+  ]
+}

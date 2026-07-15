@@ -53,7 +53,8 @@ namespace {
 const int kLocalListenPort = 49120;      // Plugin receives agent replies
 const int kBridgeTargetPort = 49121;     // Bridge receives pilot prompts
 const char* kBridgeTargetIp = "127.0.0.1";
-const int kMaxMessageChars = 400;
+const std::size_t kMaxWireBytes = 1800;
+const int kMaxInputChars = 400;
 const std::size_t kMaxHistory = 80;
 const float kPollIntervalSec = 0.05f;
 const XPLMFontID kChatFont = xplmFont_Proportional;
@@ -92,22 +93,42 @@ static std::string trim_copy(const std::string& s) {
     return s.substr(start, end - start);
 }
 
+static std::size_t utf8_char_len(unsigned char c) {
+    if ((c & 0x80u) == 0u) return 1;
+    if ((c & 0xE0u) == 0xC0u) return 2;
+    if ((c & 0xF0u) == 0xE0u) return 3;
+    if ((c & 0xF8u) == 0xF0u) return 4;
+    return 1;
+}
+
 static std::string sanitize_single_line(const std::string& raw) {
     std::string out;
     out.reserve(raw.size());
-    for (char c : raw) {
+    std::size_t i = 0;
+    while (i < raw.size()) {
+        char c = raw[i];
         if (c == '\r' || c == '\n' || c == '\t') {
+            if (out.size() + 1 > kMaxWireBytes) {
+                break;
+            }
             out.push_back(' ');
+            ++i;
             continue;
         }
         unsigned char uc = static_cast<unsigned char>(c);
         if (uc < 32 && c != ' ') {
+            ++i;
             continue;
         }
-        out.push_back(c);
-        if (static_cast<int>(out.size()) >= kMaxMessageChars) {
+        std::size_t n = utf8_char_len(uc);
+        if (i + n > raw.size()) {
             break;
         }
+        if (out.size() + n > kMaxWireBytes) {
+            break;
+        }
+        out.append(raw, i, n);
+        i += n;
     }
     return trim_copy(out);
 }
@@ -122,20 +143,12 @@ static std::vector<std::string> wrap_text_by_columns(
         return lines;
     }
 
-    auto utf8_char_len = [](unsigned char c) -> int {
-        if ((c & 0x80u) == 0u) return 1;
-        if ((c & 0xE0u) == 0xC0u) return 2;
-        if ((c & 0xF0u) == 0xE0u) return 3;
-        if ((c & 0xF8u) == 0xF0u) return 4;
-        return 1;
-    };
-
     std::string current;
     int col = 0;
     std::size_t i = 0;
     while (i < source.size()) {
         unsigned char c = static_cast<unsigned char>(source[i]);
-        int n = utf8_char_len(c);
+        std::size_t n = utf8_char_len(c);
         if (i + static_cast<std::size_t>(n) > source.size()) {
             n = 1;
         }
@@ -274,7 +287,7 @@ static float poll_bridge_cb(float, float, int, void*) {
         return kPollIntervalSec;
     }
 
-    char buffer[2048];
+    char buffer[4096];
     sockaddr_in src {};
     socket_len_t srcLen = sizeof(src);
     while (true) {
@@ -409,7 +422,7 @@ static void create_ui() {
         gWindow,
         xpWidgetClass_TextField);
     XPSetWidgetProperty(gInputField, xpProperty_TextFieldType, xpTextEntryField);
-    XPSetWidgetProperty(gInputField, xpProperty_MaxCharacters, kMaxMessageChars);
+    XPSetWidgetProperty(gInputField, xpProperty_MaxCharacters, kMaxInputChars);
     XPAddWidgetCallback(gInputField, chat_widget_cb);
 
     gSendButton = XPCreateWidget(

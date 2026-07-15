@@ -2,14 +2,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import xpc
 
 from .copilot_core import Action, ActionPlan, ActionType, ExecResult, FlightSnapshot, GuardResult
+from .sop_policy import SopPolicy
 
 
 class ActionGuard:
-    def check(self, plan: ActionPlan, latest: FlightSnapshot) -> GuardResult:
+    def __init__(self, sop_policy: SopPolicy | None = None) -> None:
+        self.sop_policy = sop_policy
+
+    def check(self, plan: ActionPlan, latest: FlightSnapshot, situation: Any | None = None) -> GuardResult:
         # 守卫层：所有写操作先做参数范围和场景约束校验
         violations: list[str] = []
         for action in plan.actions:
@@ -41,7 +46,20 @@ class ActionGuard:
                     violations.append("brake release command blocked at high speed")
             else:
                 violations.append(f"unsupported action type: {action.type}")
+            violations.extend(self._check_sop(action, situation))
         return GuardResult(allowed=len(violations) == 0, violations=violations)
+
+    def _check_sop(self, action: Action, situation: Any | None) -> list[str]:
+        if self.sop_policy is None:
+            return []
+        phase = str(getattr(situation, "phase", "") or "")
+        risks = getattr(situation, "risks", None) or []
+        return self.sop_policy.check_action(
+            action.type.value,
+            value=action.value,
+            phase=phase,
+            risks=risks,
+        )
 
 
 class ActionExecutor:

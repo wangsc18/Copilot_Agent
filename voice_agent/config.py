@@ -12,6 +12,9 @@ class VoiceConfig:
     enabled: bool = False
     mode: str = "hybrid"
     fallback_text: bool = True
+    ui_language: str = "zh"
+    voice_reply_language: str = "auto"
+    ptt_key: str = "f11"
     sample_rate_hz: int = 24000
     frame_ms: int = 20
     vad_silence_ms: int = 450
@@ -33,6 +36,9 @@ class VoiceConfig:
         if mode not in {"hybrid", "e2e", "cascade"}:
             mode = "hybrid"
         fallback_text = _to_bool(os.getenv("VOICE_FALLBACK_TEXT"), default=True)
+        ui_language = _normalize_language(os.getenv("VOICE_UI_LANGUAGE"), default="zh")
+        voice_reply_language = _normalize_language(os.getenv("VOICE_REPLY_LANGUAGE"), default="auto")
+        ptt_key = _normalize_ptt_key(os.getenv("VOICE_PTT_KEY"))
         sample_rate_hz = _to_int(os.getenv("VOICE_SAMPLE_RATE_HZ"), default=24000)
         frame_ms = _to_int(os.getenv("VOICE_FRAME_MS"), default=20)
         vad_silence_ms = _to_int(os.getenv("VOICE_VAD_SILENCE_MS"), default=450)
@@ -55,6 +61,9 @@ class VoiceConfig:
             enabled=enabled,
             mode=mode,
             fallback_text=fallback_text,
+            ui_language=ui_language,
+            voice_reply_language=voice_reply_language,
+            ptt_key=ptt_key,
             sample_rate_hz=sample_rate_hz,
             frame_ms=frame_ms,
             vad_silence_ms=vad_silence_ms,
@@ -89,6 +98,27 @@ def _to_int(raw: str | None, *, default: int) -> int:
         return int(raw.strip())
     except Exception:
         return default
+
+
+def _normalize_language(raw: str | None, *, default: str) -> str:
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in {"zh", "cn", "chinese", "中文"}:
+        return "zh"
+    if value in {"en", "english", "英文"}:
+        return "en"
+    if value in {"auto", "bilingual", "bi", "双语"}:
+        return "auto"
+    return default
+
+
+def _normalize_ptt_key(raw: str | None) -> str:
+    if raw is None:
+        return "f11"
+    value = raw.strip().lower()
+    allowed = {"f8", "f9", "f10", "f11", "f12", "pause"}
+    return value if value in allowed else "f11"
 
 
 def _parse_providers(raw: str | None) -> tuple[str, ...]:

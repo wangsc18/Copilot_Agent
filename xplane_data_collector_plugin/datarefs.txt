@@ -1,0 +1,62 @@
+# 飞行状态 dataref 清单（可编辑）——只管 states.jsonl 里记哪些"状态"。
+# 插件优先读 <X-Plane>/CoPilotDataCollector/datarefs.txt；不存在则用内置默认。
+# 一行一个 dataref；行尾加 " event" 表示同时按变化记到 input_events.jsonl（离散事件）。
+# # 开头为注释，空行忽略。当前机模上不存在的 dataref 会被静默跳过（状态栏显示 skipped N）。
+#
+# 注意：主操纵通道（pitch/roll/yaw 摇杆、油门、襟翼、减速板、起落架、停留刹）
+#   不在本表里——它们由插件硬编码成 8 个"控制通道"，10Hz 记到 controls.jsonl
+#   （键用 xpc 工具名 set_pitch_cmd/set_throttle/...）+ 变化记到 input_events.jsonl。
+#   所以本表只放"飞行状态"和"离散系统事件"（自动驾驶/无线电/灯光等）。
+
+# --- 姿态 / 位置 ---
+sim/flightmodel/position/theta
+sim/flightmodel/position/phi
+sim/flightmodel/position/psi
+sim/flightmodel/position/elevation
+sim/flightmodel/position/latitude
+sim/flightmodel/position/longitude
+
+# --- 仪表 ---
+sim/cockpit2/gauges/indicators/airspeed_kts_pilot
+sim/cockpit2/gauges/indicators/ground_speed_kt
+sim/cockpit2/gauges/indicators/vvi_fpm_pilot
+sim/cockpit2/gauges/indicators/altitude_ft_pilot
+sim/cockpit2/gauges/indicators/heading_AHARS_deg_mag_pilot
+sim/cockpit2/gauges/indicators/g_force
+
+# --- 起落架实际位置 / 配平（状态） ---
+sim/flightmodel2/gear/gear_deploy_ratio
+sim/flightmodel2/controls/pitch_trim_ratio
+sim/flightmodel2/controls/roll_trim_ratio
+sim/flightmodel2/controls/yaw_trim_ratio
+
+# --- 发动机 / 燃油 / 电气（状态） ---
+sim/cockpit2/engine/indicators/engine_speed_rpm[0]
+sim/cockpit2/engine/indicators/EGT_deg_C[0]
+sim/cockpit2/engine/indicators/fuel_flow_kg_sec[0]
+sim/cockpit2/engine/indicators/manifold_pressure_in_hg[0]
+sim/cockpit2/fuel/fuel_quantity
+sim/cockpit2/electrical/bus_voltage[0]
+
+# --- 环境 / 模拟时间（状态） ---
+sim/weather/aircraft/wind_speed_kt
+sim/weather/aircraft/wind_direction_degt
+sim/weather/aircraft/temp_le_c
+sim/time/total_running_time_sec
+
+# --- 离散系统事件（变化时记 input_events） ---
+sim/cockpit2/autopilot/autopilot_mode event
+sim/cockpit2/autopilot/autopilot_state event
+sim/cockpit2/autopilot/heading_mag event
+sim/cockpit2/autopilot/altitude_reference event
+sim/cockpit2/radios/frequencies/com1 event
+sim/cockpit2/radios/frequencies/com2 event
+sim/cockpit2/radios/frequencies/nav1 event
+sim/cockpit2/radios/transponder_code event
+sim/cockpit2/switches/beacon_on event
+sim/cockpit2/switches/strobe_lights_on event
+sim/cockpit2/switches/landing_lights_on event
+sim/cockpit2/switches/taxi_light_on event
+sim/cockpit2/switches/nav_lights_on event
+sim/cockpit2/electrical/battery_on[0] event
+sim/cockpit2/electrical/generator_on[0] event

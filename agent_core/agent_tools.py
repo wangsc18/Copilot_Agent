@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 """Backend tool bridge and fast command router.
 
@@ -22,6 +22,7 @@ from .copilot_guard_executor import ActionExecutor, ActionGuard
 from .copilot_situation import SituationInferenceEngine
 from .copilot_state_monitor import FlightStateMonitor
 from .background_tools import BackgroundToolRunner
+from .sop_workflow import SopWorkflowEngine
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
@@ -158,6 +159,19 @@ def load_fast_path_policy(base_dir: Path) -> FastPathPolicy:
     return FastPathPolicy.default()
 
 
+def _log_agent_action(plan, latest, situation, guard_result, exec_result, result):
+    # 数据采集钩子：DATA_COLLECTION 未启用时零开销。采集异常不得影响主流程。
+    try:
+        from .data_collector import get_collector
+
+        collector = get_collector()
+        if collector is None:
+            return
+        collector.log_agent_action(plan, latest, situation, guard_result, exec_result, result)
+    except Exception:
+        pass
+
+
 class AgentToolBridge:
     """Single backend authority for flight state reads and guarded control writes."""
 
@@ -168,11 +182,13 @@ class AgentToolBridge:
         situation_engine: SituationInferenceEngine,
         guard: ActionGuard,
         executor: ActionExecutor,
+        workflow_engine: SopWorkflowEngine | None = None,
     ) -> None:
         self.monitor = monitor
         self.situation_engine = situation_engine
         self.guard = guard
         self.executor = executor
+        self.workflow_engine = workflow_engine
         self.background = BackgroundToolRunner()
 
     @staticmethod
@@ -246,15 +262,33 @@ class AgentToolBridge:
         if latest is None:
             return {"ok": False, "error": self.monitor.get_last_error() or "no_samples", "state": None}
         situation = self.situation_engine.infer(latest, self.monitor.get_window(10.0), self.monitor.get_window(30.0))
-        return {"ok": True, "error": self.monitor.get_last_error(), "state": {"latest": asdict(latest), "phase": situation.phase, "confidence": situation.confidence, "evidence": situation.evidence, "risks": situation.risks}}
+        state = {
+            "latest": asdict(latest),
+            "phase": situation.phase,
+            "confidence": situation.confidence,
+            "evidence": situation.evidence,
+            "risks": situation.risks,
+        }
+        if self.workflow_engine is not None:
+            state["workflow"] = self.workflow_engine.infer_report(situation, latest).to_prompt_dict()
+        return {"ok": True, "error": self.monitor.get_last_error(), "state": state}
 
     def _exec_write_action(self, plan: ActionPlan) -> dict[str, Any]:
         latest = self.monitor.get_latest()
         if latest is None:
-            return {"ok": False, "error": "no_latest_snapshot_for_guard", "executed": []}
-        guard_result = self.guard.check(plan, latest)
+            result = {"ok": False, "error": "no_latest_snapshot_for_guard", "executed": []}
+            _log_agent_action(plan, latest, None, None, None, result)
+            return result
+        situation = self.situation_engine.infer(latest, self.monitor.get_window(10.0), self.monitor.get_window(30.0))
+        workflow_block = self._check_workflow_plan(plan, latest, situation)
+        if workflow_block is not None:
+            _log_agent_action(plan, latest, situation, None, None, workflow_block)
+            return workflow_block
+        guard_result = self.guard.check(plan, latest, situation)
         exec_result = self.executor.execute(plan, guard_result)
-        return {"ok": exec_result.success, "guard_allowed": guard_result.allowed, "guard_violations": guard_result.violations, "executed": exec_result.executed, "error": exec_result.error}
+        result = {"ok": exec_result.success, "guard_allowed": guard_result.allowed, "guard_violations": guard_result.violations, "executed": exec_result.executed, "error": exec_result.error}
+        _log_agent_action(plan, latest, situation, guard_result, exec_result, result)
+        return result
 
     @staticmethod
     def _clamp(value: float, lo: float, hi: float) -> float:
@@ -278,6 +312,9 @@ class AgentToolBridge:
     def _set_target_pitch_deg(self, target_deg: float, *, timeout_s: float = 6.0) -> dict[str, Any]:
         target_deg = self._clamp(float(target_deg), -15.0, 20.0)
         timeout_s = self._clamp(float(timeout_s), 1.0, 12.0)
+        sop_block = self._check_sop_target("set_target_pitch_deg", value=target_deg)
+        if sop_block is not None:
+            return {**sop_block, "target_pitch_deg": target_deg}
         start = time.time()
         steps = 0
         last_exec: dict[str, Any] | None = None
@@ -341,6 +378,9 @@ class AgentToolBridge:
     def _turn_to_heading(self, target_heading_deg: float, *, timeout_s: float = 16.0) -> dict[str, Any]:
         target = float(target_heading_deg) % 360.0
         timeout_s = self._clamp(float(timeout_s), 3.0, 30.0)
+        sop_block = self._check_sop_target("turn_to_heading", heading_deg=target)
+        if sop_block is not None:
+            return {**sop_block, "target_heading_deg": target}
         start = time.time()
         steps = 0
         last_exec: dict[str, Any] | None = None
@@ -410,6 +450,58 @@ class AgentToolBridge:
             "steps": steps,
             "control_sign_flipped": sign_flipped,
             "executed": [] if last_exec is None else last_exec.get("executed", []),
+        }
+
+    def _check_sop_target(
+        self,
+        action_name: str,
+        *,
+        value: float | None = None,
+        heading_deg: float | None = None,
+    ) -> dict[str, Any] | None:
+        policy = getattr(self.guard, "sop_policy", None)
+        if policy is None:
+            return None
+        latest = self.monitor.get_latest()
+        if latest is None:
+            return {"ok": False, "error": "no_latest_snapshot_for_sop_guard", "executed": []}
+        situation = self.situation_engine.infer(latest, self.monitor.get_window(10.0), self.monitor.get_window(30.0))
+        heading_delta = None
+        if heading_deg is not None:
+            heading_delta = self._heading_error(float(heading_deg), float(latest.heading_true_deg))
+        violations = policy.check_action(
+            action_name,
+            value=value,
+            phase=str(getattr(situation, "phase", "") or ""),
+            risks=getattr(situation, "risks", None) or [],
+            heading_delta_deg=heading_delta,
+        )
+        if not violations:
+            return None
+        return {
+            "ok": False,
+            "error": "sop_guard_blocked: " + "; ".join(violations),
+            "guard_allowed": False,
+            "guard_violations": violations,
+            "executed": [],
+        }
+
+    def _check_workflow_plan(self, plan: ActionPlan, latest, situation) -> dict[str, Any] | None:
+        if self.workflow_engine is None:
+            return None
+        report = self.workflow_engine.infer_report(situation, latest)
+        violations: list[str] = []
+        for action in plan.actions:
+            violations.extend(self.workflow_engine.check_action(action.type.value, report))
+        if not violations:
+            return None
+        return {
+            "ok": False,
+            "error": "workflow_gate_blocked: " + "; ".join(violations),
+            "guard_allowed": False,
+            "guard_violations": violations,
+            "workflow": report.to_prompt_dict(),
+            "executed": [],
         }
 
 
@@ -606,36 +698,75 @@ class FastCommandRouter:
         return (float(current) + float(delta_deg)) % 360.0
 
     @staticmethod
-    def _summarize_target_result(name: str, result: dict[str, Any]) -> str:
-        if name == "set_target_pitch_deg":
-            target = result.get("target_pitch_deg")
-            final = result.get("final_pitch_deg")
-            target_text = "-" if target is None else f"{float(target):.1f}"
-            final_text = "-" if final is None else f"{float(final):.1f}"
-            if result.get("ok"):
-                return f"仰角目标已完成（目标 {target_text}°，当前 {final_text}°）"
-            return f"仰角目标未在时限内收敛（目标 {target_text}°，当前 {final_text}°）"
-        if name == "turn_to_heading":
-            target = result.get("target_heading_deg")
-            final = result.get("final_heading_deg")
-            target_text = "-" if target is None else f"{float(target):.0f}"
-            final_text = "-" if final is None else f"{float(final):.0f}"
-            if result.get("ok"):
-                return f"航向目标已完成（目标 {target_text}°，当前 {final_text}°）"
-            return f"航向目标未在时限内收敛（目标 {target_text}°，当前 {final_text}°）"
-        return f"{name} executed"
+    def _fmt_number(value: Any, *, decimals: int = 2, fallback: str = "-") -> str:
+        if value is None:
+            return fallback
+        try:
+            number = float(value)
+        except Exception:
+            return str(value)
+        if decimals <= 0:
+            return str(int(round(number)))
+        text = f"{number:.{decimals}f}"
+        return text.rstrip("0").rstrip(".")
 
-    def _format_state_summary(self, result: dict[str, Any]) -> tuple[str, str]:
+    @staticmethod
+    def _summarize_target_result(name: str, result: dict[str, Any], *, lang: str = "zh") -> str:
+        ok = bool(result.get("ok"))
+        if name == "set_target_pitch_deg":
+            target_text = FastCommandRouter._fmt_number(result.get("target_pitch_deg"), decimals=1)
+            final_text = FastCommandRouter._fmt_number(result.get("final_pitch_deg"), decimals=1)
+            if lang == "en":
+                return (
+                    f"Pitch target reached: target {target_text} degrees, current {final_text} degrees."
+                    if ok
+                    else f"Pitch target not reached in time: target {target_text} degrees, current {final_text} degrees."
+                )
+            return (
+                f"仰角目标已完成：目标 {target_text} 度，当前约 {final_text} 度。"
+                if ok
+                else f"仰角目标未在时限内收敛：目标 {target_text} 度，当前约 {final_text} 度。"
+            )
+        if name == "turn_to_heading":
+            target_text = FastCommandRouter._fmt_number(result.get("target_heading_deg"), decimals=0)
+            final_text = FastCommandRouter._fmt_number(result.get("final_heading_deg"), decimals=0)
+            if lang == "en":
+                return (
+                    f"Heading target reached: target {target_text} degrees, current heading about {final_text} degrees."
+                    if ok
+                    else f"Heading target not reached in time: target {target_text} degrees, current heading about {final_text} degrees."
+                )
+            return (
+                f"航向目标已完成：目标 {target_text} 度，当前约 {final_text} 度。"
+                if ok
+                else f"航向目标未在时限内收敛：目标 {target_text} 度，当前约 {final_text} 度。"
+            )
+        return f"{name} executed." if lang == "en" else f"{name} 已执行。"
+
+    def _format_state_summary(self, result: dict[str, Any], *, lang: str = "zh") -> tuple[str, str]:
         state = result.get("state") or {}
         latest = state.get("latest") or {}
         risks = state.get("risks") or []
-        risk_text = "无明显风险" if not risks else "，".join(risks)
+        phase = str(state.get("phase") or "unknown")
+        confidence = float(state.get("confidence") or 0.0)
+        airspeed = self._fmt_number(latest.get("airspeed_kts"), decimals=0)
+        altitude = self._fmt_number(latest.get("altitude_ft"), decimals=0)
+        vertical_speed = self._fmt_number(latest.get("vertical_speed_fpm"), decimals=0)
+        if lang == "en":
+            risk_text = "no obvious risk" if not risks else "; ".join(map(str, risks))
+            reply = (
+                f"Phase: {phase} | Confidence: {confidence:.2f} | "
+                f"Airspeed: {airspeed} kt | Altitude: {altitude} ft | "
+                f"Vertical speed: {vertical_speed} fpm | Risks: {risk_text}"
+            )
+            return reply, f"{phase} | {risk_text}"[:120]
+        risk_text = "无明显风险" if not risks else "；".join(map(str, risks))
         reply = (
-            f"阶段：{state.get('phase', 'unknown')} | 置信度：{state.get('confidence', 0.0):.2f} | "
-            f"空速：{latest.get('airspeed_kts', '-')} kt | 高度：{latest.get('altitude_ft', '-')} ft | "
-            f"升降率：{latest.get('vertical_speed_fpm', '-')} fpm | 风险：{risk_text}"
+            f"阶段：{phase} | 置信度：{confidence:.2f} | "
+            f"空速：{airspeed} kt | 高度：{altitude} ft | "
+            f"升降率：{vertical_speed} fpm | 风险：{risk_text}"
         )
-        return reply, f"{state.get('phase', 'unknown')} | {risk_text}"[:120]
+        return reply, f"{phase} | {risk_text}"[:120]
 
     def _action_mode(self, action_name: str) -> str:
         policy = self.policy.action_policies.get(action_name)
@@ -685,7 +816,29 @@ class FastCommandRouter:
 
         return True, None, ctx
 
-    def route(self, prompt: str) -> FastPathDecision | None:
+    def _gate_reason_text(self, reason: str | None, *, lang: str) -> str:
+        if not reason:
+            return "Deferred to the slow backend path." if lang == "en" else "已转慢路径处理。"
+        key = reason.split(":", 1)[0]
+        if lang == "en":
+            mapping = {
+                "state_unavailable_for_fast_gate": "Deferred to the slow backend path: state is unavailable.",
+                "phase_blocked": "Deferred to the slow backend path: current phase is not allowed for fast control.",
+                "risk_blocked": "Deferred to the slow backend path: current risk requires slower handling.",
+                "target_pitch_too_large_for_fast_path": "Deferred to the slow backend path: pitch target exceeds the fast-path limit.",
+                "heading_delta_too_large_for_fast_path": "Deferred to the slow backend path: heading change exceeds the fast-path limit.",
+            }
+            return mapping.get(key, f"Deferred to the slow backend path: {reason}")
+        mapping = {
+            "state_unavailable_for_fast_gate": "状态不可用，已转慢路径处理。",
+            "phase_blocked": "当前阶段不允许快路径控制，已转慢路径处理。",
+            "risk_blocked": "当前风险不允许快路径控制，已转慢路径处理。",
+            "target_pitch_too_large_for_fast_path": "目标仰角超出快路径阈值，已转慢路径处理。",
+            "heading_delta_too_large_for_fast_path": "航向变化超出快路径阈值，已转慢路径处理。",
+        }
+        return mapping.get(key, f"已转慢路径处理：{reason}")
+
+    def route(self, prompt: str, *, lang: str = "zh") -> FastPathDecision | None:
         text = self._normalize(prompt)
         if not text:
             return None
@@ -706,7 +859,7 @@ class FastCommandRouter:
         if target_ops:
             gate_ok, gate_reason, gate_ctx = self._check_fast_gate_for_targets(target_pitch=target_pitch, target_heading=target_heading)
             if not gate_ok:
-                summary = f"已转慢路径：{gate_reason}"
+                summary = self._gate_reason_text(gate_reason, lang=lang)
                 return FastPathDecision(
                     handled=True,
                     kind="fast_gate_defer",
@@ -721,10 +874,10 @@ class FastCommandRouter:
             for tool_name, args in target_ops:
                 result = self.tools.execute(tool_name, args)
                 results.append({"tool": tool_name, "result": result})
-                summaries.append(self._summarize_target_result(tool_name, result))
+                summaries.append(self._summarize_target_result(tool_name, result, lang=lang))
             all_ok = all(bool(item["result"].get("ok")) for item in results)
-            reply = "；".join(summaries) + "。"
-            overlay = "；".join(summaries)[:120]
+            reply = " ".join(summaries)
+            overlay = " ".join(summaries)[:120]
             kind = "fast_target_control" if all_ok else "fast_target_control_partial"
             return FastPathDecision(True, kind, reply, overlay, False, {"results": results}, reply)
 
@@ -732,8 +885,14 @@ class FastCommandRouter:
             result = self.tools.execute("get_flight_state", {})
             if not result.get("ok"):
                 error = result.get("error", "unknown_error")
-                return FastPathDecision(True, "state_query_failed", f"当前状态读取失败：{error}", "state read failed", False, result, "状态读取失败")
-            reply, overlay = self._format_state_summary(result)
+                if lang == "en":
+                    reply = f"Current flight state read failed: {error}."
+                    overlay = "state read failed"
+                else:
+                    reply = f"当前状态读取失败：{error}。"
+                    overlay = "状态读取失败"
+                return FastPathDecision(True, "state_query_failed", reply, overlay, False, result, reply)
+            reply, overlay = self._format_state_summary(result, lang=lang)
             return FastPathDecision(True, "state_query", reply, overlay, False, result, reply)
 
         actions: list[Action] = []
@@ -759,26 +918,36 @@ class FastCommandRouter:
         result = self.tools.execute_plan(ActionPlan(requested_by="fast_rule", mode=ControlMode.ASSISTED, actions=actions))
         if not result.get("ok"):
             violations = result.get("guard_violations") or []
-            msg = "；".join(map(str, violations)) if violations else str(result.get("error") or "execution_failed")
-            return FastPathDecision(True, "fast_blocked", f"已阻止执行：{msg}", "command blocked", False, result, f"已阻止执行：{msg}")
+            msg = "; ".join(map(str, violations)) if violations else str(result.get("error") or "execution_failed")
+            if lang == "en":
+                reply = f"Command blocked: {msg}."
+                overlay = "command blocked"
+            else:
+                reply = f"已阻止执行：{msg}。"
+                overlay = "命令已阻止"
+            return FastPathDecision(True, "fast_blocked", reply, overlay, False, result, reply)
 
         action_texts: list[str] = []
         for action in actions:
             if action.type == ActionType.SET_THROTTLE:
-                action_texts.append(f"油门 {self._format_ratio(float(action.value))}")
+                action_texts.append(("Throttle " if lang == "en" else "油门 ") + self._format_ratio(float(action.value)))
             elif action.type == ActionType.SET_ROLL_CMD:
-                action_texts.append(f"横滚 {float(action.value):+.2f}")
+                action_texts.append(("Roll " if lang == "en" else "横滚 ") + f"{float(action.value):+.2f}")
             elif action.type == ActionType.SET_PITCH_CMD:
-                action_texts.append(f"俯仰 {float(action.value):+.2f}")
+                action_texts.append(("Pitch " if lang == "en" else "俯仰 ") + f"{float(action.value):+.2f}")
             elif action.type == ActionType.SET_RUDDER_CMD:
-                action_texts.append(f"方向舵 {float(action.value):+.2f}")
+                action_texts.append(("Rudder " if lang == "en" else "方向舵 ") + f"{float(action.value):+.2f}")
             elif action.type == ActionType.SET_SPEEDBRAKE:
-                action_texts.append(f"速度刹车 {float(action.value):+.2f}")
+                action_texts.append(("Speedbrake " if lang == "en" else "减速板 ") + f"{float(action.value):+.2f}")
             elif action.type == ActionType.SET_FLAPS:
-                action_texts.append(f"襟翼 {self._format_ratio(float(action.value))}")
+                action_texts.append(("Flaps " if lang == "en" else "襟翼 ") + self._format_ratio(float(action.value)))
             elif action.type == ActionType.SET_GEAR:
-                action_texts.append("起落架放下" if int(action.value or 0) == 1 else "起落架收起")
+                if lang == "en":
+                    action_texts.append("Gear down" if int(action.value or 0) == 1 else "Gear up")
+                else:
+                    action_texts.append("起落架放下" if int(action.value or 0) == 1 else "起落架收起")
             elif action.type == ActionType.RELEASE_BRAKES:
-                action_texts.append("刹车已释放")
-        reply = "已执行：" + "，".join(action_texts) + "。"
+                action_texts.append("Brakes released" if lang == "en" else "刹车已释放")
+        reply = ("Executed: " if lang == "en" else "已执行：") + "; ".join(action_texts) + ("." if lang == "en" else "。")
+        return FastPathDecision(True, "fast_control", reply, "; ".join(action_texts)[:120], True, result, reply)
         return FastPathDecision(True, "fast_control", reply, "；".join(action_texts)[:120], True, result, reply)

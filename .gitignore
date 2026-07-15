@@ -33,3 +33,13 @@ Desktop.ini
 
 # Local reference / temporary files
 .xpc_ref/
+
+# Data collection outputs (generated training data, not source)
+data_collection/sessions/
+data_collection/events/
+data_collection/sft/
+
+# Data collector plugin: third-party X-Plane SDK + build artifacts
+xplane_data_collector_plugin/SDK/
+xplane_data_collector_plugin/build/
+xplane_data_collector_plugin/build_output/

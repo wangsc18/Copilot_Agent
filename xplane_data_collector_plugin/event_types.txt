@@ -1,0 +1,17 @@
+# 意外事件类型清单（可编辑）。
+# 插件优先读 <X-Plane>/CoPilotDataCollector/event_types.txt；不存在则用内置默认。
+# 格式：每行一个事件，"键|显示名"——键记入数据（建议英文 snake_case），显示名在界面上给人看。
+# 只有键也行（键同时作为显示名）。# 开头为注释，空行忽略。
+
+engine_failure|发动机故障
+engine_fire|发动机失火
+system_fault|系统失效(elect/hyd/press)
+avionics_failure|航电失效
+weather_windshear|天气/风切变
+traffic_tcas_ra|交通避让(TCAS RA)
+go_around|复飞
+bird_strike|鸟击
+runway_incursion|跑道入侵
+cabin_emergency|客舱紧急
+medical|机上医疗
+other|其他

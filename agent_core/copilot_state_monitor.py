@@ -7,6 +7,31 @@ from collections import deque
 import xpc
 
 from .copilot_core import FlightSnapshot
+from .data_collector import get_collector
+
+
+def _log_state_sample(reader: XPlaneStateReader, snapshot: FlightSnapshot) -> None:
+    # 数据采集钩子：DATA_COLLECTION 未启用时 get_collector() 返回 None，零开销
+    collector = get_collector()
+    if collector is None:
+        return
+    try:
+        ctrl = reader.client.getCTRL()  # [pitch, roll, yaw, throttle, gear, flaps, speedbrake]
+        controls = {
+            "pitch_cmd": float(ctrl[0]),
+            "roll_cmd": float(ctrl[1]),
+            "yaw_cmd": float(ctrl[2]),
+            "throttle": float(ctrl[3]),
+            "gear": float(ctrl[4]),
+            "flaps": float(ctrl[5]),
+            "speedbrake": float(ctrl[6]),
+        }
+    except Exception:
+        controls = None
+    try:
+        collector.log_state(snapshot, controls)
+    except Exception:
+        pass
 
 
 class XPlaneStateReader:
@@ -138,6 +163,7 @@ class FlightStateMonitor:
                             self._samples.append(snap)
                             self._trim_locked(tick)
                             self._last_error = None
+                        _log_state_sample(reader, snap)
                         time.sleep(max(period - (time.time() - tick), 0.0))
             except Exception as exc:
                 with self._lock:

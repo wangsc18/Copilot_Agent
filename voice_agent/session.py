@@ -27,16 +27,6 @@ from .orchestrator import VoiceOrchestrator
 
 VoiceLogFn = Callable[[str], None]
 
-DEFAULT_DOUBAO_BOT_NAME = "副驾语音网关"
-DEFAULT_DOUBAO_SYSTEM_ROLE = (
-    "你是 X-Plane Co-Pilot 的前台实时语音网关，只负责听写、简短确认、澄清和等待后台结果。"
-    "涉及飞行状态读取、风险分析、工具调用、控制指令或执行结果时，后台 X-Plane agent 是唯一权威来源。"
-    "在后台结果返回前，只能说“收到，正在交给后台处理”或提出必要澄清；不得编造高度、速度、航向、风险或执行结果。"
-    "普通寒暄可以简短回答，但必须说明自己是语音网关，不是飞行状态事实源。"
-)
-DEFAULT_DOUBAO_SPEAKING_STYLE = "语气简洁、专业、克制。优先使用短句确认，不扩展推断。"
-
-
 # Override legacy mojibake defaults above with readable runtime prompts.
 DEFAULT_DOUBAO_BOT_NAME = "副驾语音网关"
 DEFAULT_DOUBAO_SYSTEM_ROLE = (
@@ -66,6 +56,18 @@ class VoiceSession(ABC):
         return False
 
     def allow_gateway_tts(self, allowed: bool, *, ttl_s: float = 8.0) -> None:
+        return None
+
+    def set_push_to_talk(self, enabled: bool) -> None:
+        return None
+
+    def set_voice_reply_language(self, language: str) -> None:
+        return None
+
+    def set_push_to_talk_pressed(self, pressed: bool) -> None:
+        return None
+
+    def set_ptt_key(self, key: str) -> None:
         return None
 
     def _log(self, message: str) -> None:
@@ -113,6 +115,8 @@ class OpenAIRealtimeSession(MockRealtimeSession):
         self._append_bytes_total = 0
         self._append_frames_total = 0
         self._last_audio_stats_log_at = 0.0
+        self._push_to_talk_enabled = False
+        self._ptt_pressed = False
 
     def start(self) -> None:
         api_key = _read_env("OPENAI_API_KEY")
@@ -501,6 +505,9 @@ class VolcengineRealtimeSession(VoiceSession):
         self._log_mic_stats = (_read_env("VOICE_LOG_MIC_STATS") or "").lower() in {"1", "true", "yes", "on"}
         self._tts_playback_allowed_until = 0.0
         self._gateway_tts_allowed_until = 0.0
+        self._push_to_talk_enabled = False
+        self._push_to_talk_pressed = False
+        self._ptt_key = self.config.ptt_key
 
     def start(self) -> None:
         app_id = _read_env("VOLCENGINE_APP_ID")
@@ -564,6 +571,33 @@ class VolcengineRealtimeSession(VoiceSession):
     def allow_gateway_tts(self, allowed: bool, *, ttl_s: float = 8.0) -> None:
         self._gateway_tts_allowed_until = time.time() + max(0.5, ttl_s) if allowed else 0.0
         self._log(f"[voice_session] gateway_tts_allowed={allowed}")
+
+    def set_push_to_talk(self, enabled: bool) -> None:
+        self._push_to_talk_enabled = bool(enabled)
+        self._log(f"[voice_session] push_to_talk_enabled={self._push_to_talk_enabled}")
+
+    def set_push_to_talk_pressed(self, pressed: bool) -> None:
+        was_pressed = self._push_to_talk_pressed
+        self._push_to_talk_pressed = bool(pressed)
+        self._log(f"[voice_session] push_to_talk_pressed={self._push_to_talk_pressed}")
+        if self._push_to_talk_enabled and was_pressed and not self._push_to_talk_pressed:
+            self._end_push_to_talk_turn()
+
+    def set_ptt_key(self, key: str) -> None:
+        self._ptt_key = (key or "f12").strip().lower() or "f12"
+        self._log(f"[voice_session] ptt_key={self._ptt_key}")
+
+    def _end_push_to_talk_turn(self) -> None:
+        session_id = self._protocol.session_id
+        if not session_id or self._ws is None:
+            self._log("[voice_session] push_to_talk release ignored before session is ready")
+            return
+        try:
+            self._send_binary(self._protocol.build_end_asr(session_id=session_id))
+            self.orchestrator.transition(VoiceEventType.TURN_END, {"source": "push_to_talk_release"})
+            self._log("[voice_session] EndASR sent for push_to_talk release")
+        except Exception as exc:
+            self._log(f"[voice_session] EndASR send failed: {type(exc).__name__}: {exc}")
 
     def _run_ws_loop(self) -> None:
         import websocket  # type: ignore
@@ -647,6 +681,8 @@ class VolcengineRealtimeSession(VoiceSession):
                     data, _overflow = stream.read(blocksize)
                     if not data:
                         continue
+                    if self._push_to_talk_enabled and not self._push_to_talk_pressed:
+                        continue
                     raw = bytes(data)
                     self._append_frames_total += 1
                     self._append_bytes_total += len(raw)
@@ -657,7 +693,10 @@ class VolcengineRealtimeSession(VoiceSession):
                             + f"frames={self._append_frames_total} bytes={self._append_bytes_total} peak={_pcm16_peak_abs(raw)}"
                         )
                         self._last_audio_stats_log_at = now
-                    self.orchestrator.transition(VoiceEventType.USER_SPEAKING, {"source": "mic"})
+                    self.orchestrator.transition(
+                        VoiceEventType.USER_SPEAKING,
+                        {"source": "mic", "push_to_talk": self._push_to_talk_enabled},
+                    )
                     if not self._session_started.wait(timeout=0.05):
                         continue
                     self._send_binary(self._protocol.build_streaming_audio(raw, session_id=self._protocol.session_id))
