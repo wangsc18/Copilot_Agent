@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
+from .aircraft_profile import AircraftProfile
 from .copilot_core import FlightSnapshot, SituationReport, TrendMetrics
 
 
@@ -12,17 +14,30 @@ def compute_trend_metrics(samples: list[FlightSnapshot]) -> TrendMetrics | None:
     start = samples[0]
     end = samples[-1]
     duration = max(end.timestamp_s - start.timestamp_s, 1e-3)
+
+    def delta(field: str) -> float | None:
+        values = [getattr(s, field) for s in samples]
+        if any(v is None or not math.isfinite(v) for v in values):
+            return None
+        return values[-1] - values[0]
+
+    def average(field: str) -> float | None:
+        values = [getattr(s, field) for s in samples]
+        if any(v is None or not math.isfinite(v) for v in values):
+            return None
+        return sum(values) / len(values)
+
     return TrendMetrics(
         duration_s=duration,
-        delta_altitude_ft=end.altitude_ft - start.altitude_ft,
-        delta_airspeed_kts=end.airspeed_kts - start.airspeed_kts,
-        delta_ground_speed_kts=end.ground_speed_kts - start.ground_speed_kts,
-        delta_vsi_fpm=end.vertical_speed_fpm - start.vertical_speed_fpm,
-        avg_airspeed_kts=sum(s.airspeed_kts for s in samples) / len(samples),
-        avg_vertical_speed_fpm=sum(s.vertical_speed_fpm for s in samples) / len(samples),
+        delta_altitude_ft=delta("altitude_ft"),
+        delta_airspeed_kts=delta("airspeed_kts"),
+        delta_ground_speed_kts=delta("ground_speed_kts"),
+        delta_vsi_fpm=delta("vertical_speed_fpm"),
+        avg_airspeed_kts=average("airspeed_kts"),
+        avg_vertical_speed_fpm=average("vertical_speed_fpm"),
         avg_roll_abs_deg=sum(abs(s.roll_deg) for s in samples) / len(samples),
         avg_pitch_deg=sum(s.pitch_deg for s in samples) / len(samples),
-        avg_throttle_used_ratio=sum(s.throttle_used_ratio for s in samples) / len(samples),
+        avg_throttle_used_ratio=average("throttle_used_ratio"),
     )
 
 
@@ -145,23 +160,41 @@ def _infer_phase_scores(latest: FlightSnapshot, trend: TrendMetrics | None) -> l
     return scores
 
 
-def _detect_risks(latest: FlightSnapshot, trend10: TrendMetrics | None) -> list[str]:
+def _detect_risks(
+    latest: FlightSnapshot,
+    trend10: TrendMetrics | None,
+    profile: AircraftProfile,
+) -> list[str]:
     # 风险规则保持可解释：每条风险都可映射回具体阈值条件
     risks: list[str] = []
-    if latest.airspeed_kts < 55 and latest.vertical_speed_fpm < -500 and not _is_on_ground(latest):
+    on_ground = _is_on_ground(latest)
+    if latest.airspeed_kts < profile.min_airspeed_kts and not on_ground:
         risks.append("stall_risk")
-    if latest.airspeed_kts > 220:
+    if latest.airspeed_kts > profile.max_airspeed_kts:
         risks.append("overspeed_risk")
     if latest.throttle_cmd > 0.7 and latest.throttle_used_ratio < 0.2:
         risks.append("throttle_ineffective")
-    if latest.radio_altitude_ft is not None and latest.radio_altitude_ft < 500 and abs(latest.roll_deg) > 25:
+    if not on_ground and abs(latest.roll_deg) > profile.protection_bank_deg:
+        risks.append("bank_limit_exceeded")
+    if (
+        latest.radio_altitude_ft is not None
+        and latest.radio_altitude_ft < 500
+        and abs(latest.roll_deg) > profile.normal_max_bank_deg
+    ):
         risks.append("unstable_approach")
+    if not on_ground and not profile.min_pitch_deg <= latest.pitch_deg <= profile.max_pitch_deg:
+        risks.append("pitch_limit_exceeded")
+    if not on_ground and abs(latest.vertical_speed_fpm) > profile.max_vertical_speed_fpm:
+        risks.append("vertical_speed_limit_exceeded")
     if trend10 is not None and trend10.delta_ground_speed_kts > 15 and latest.left_brake_ratio > 0.2:
         risks.append("runway_excursion_risk")
     return risks
 
 
 class SituationInferenceEngine:
+    def __init__(self, profile: AircraftProfile | None = None) -> None:
+        self.profile = profile or AircraftProfile()
+
     def infer(
         self,
         latest: FlightSnapshot,
@@ -175,7 +208,7 @@ class SituationInferenceEngine:
         best = max(scores, key=lambda x: x.score)
         confidence = max(min(best.score, 0.99), 0.05)
         evidence = [f"{best.phase}:{best.score:.2f}"] + best.evidence
-        risks = _detect_risks(latest, trend10)
+        risks = _detect_risks(latest, trend10, self.profile)
         return SituationReport(
             phase=best.phase,
             confidence=confidence,

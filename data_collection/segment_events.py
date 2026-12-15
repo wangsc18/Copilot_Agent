@@ -26,6 +26,10 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 DC_ROOT = Path(os.getenv("DATA_COLLECTION_DIR") or (PROJECT_ROOT / "data_collection"))
 RISK_EVENTS = {"stall_risk", "overspeed_risk", "unstable_approach", "runway_excursion_risk"}
+CONTROL_CHANNELS = {
+    "set_pitch_cmd", "set_roll_cmd", "set_rudder_cmd", "set_throttle",
+    "set_speedbrake", "set_flaps", "set_gear", "parkbrake",
+}
 
 
 def _load_jsonl(path: Path) -> list[dict]:
@@ -55,25 +59,71 @@ def _load_scores(path: Path) -> dict:
     return out
 
 
-def _make_event(session_id, event_type, t0, t1, states, dialogue,
-                score=None, comment=None, risk_outcome=False):
-    traj = [s for s in states if t0 - 1000 <= int(s.get("t_ms", 0)) <= t1 + 1000]
-    dlg = [d for d in dialogue if t0 - 1000 <= int(d.get("t_ms", 0)) <= t1 + 1000]
+def _load_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+
+
+def _build_control_metadata(manifest: dict, session_context: dict) -> dict:
+    control_schema_version = int(manifest.get("control_schema_version", 0) or 0)
+    control_sample_hz = int(manifest.get("control_sample_hz", 0) or 0)
+    selected_datarefs = manifest.get("control_datarefs")
+    selected_datarefs = selected_datarefs if isinstance(selected_datarefs, dict) else {}
+    issues = []
+    if control_schema_version < 2:
+        issues.append("control_schema_version_lt_2")
+    if manifest.get("control_semantics") != "commanded_controls":
+        issues.append("control_semantics_not_commanded")
+    if control_sample_hz != 10:
+        issues.append("control_sample_hz_not_10")
+    if int(manifest.get("control_count", 0) or 0) != len(CONTROL_CHANNELS):
+        issues.append("control_count_not_8")
+    if not CONTROL_CHANNELS.issubset(selected_datarefs):
+        issues.append("control_datarefs_incomplete")
+    return {
+        "control_schema_version": control_schema_version,
+        "sample_hz": control_sample_hz,
+        "selected_datarefs": selected_datarefs,
+        "quality": "verified_command_semantics" if not issues else "unverified_control_semantics",
+        "quality_issues": issues,
+        "session_context": session_context,
+    }
+
+
+def _make_event(session_id, event_type, t0, t1, states, controls, dialogue,
+                score=None, comment=None, risk_outcome=False, sequences=None,
+                control_metadata=None):
+    traj = [s for s in states if t0 - 10000 <= int(s.get("t_ms", 0)) <= t1]
+    control_trajectory = [c for c in controls if t0 <= int(c.get("t_ms", 0)) < t1]
+    dlg = [d for d in dialogue if t0 - 10000 <= int(d.get("t_ms", 0)) <= t1 + 1000]
+    control_sequence_events = [
+        item for item in (sequences or [])
+        if t0 - 1000 <= int(item.get("t_ms", 0)) <= t1 + 1000
+    ]
     return {
         "event_id": f"{session_id}-{event_type}-{t0}",
         "session_id": session_id,
         "event_type": event_type,
         "t_start_ms": t0,
         "t_end_ms": t1,
+        "context_start_ms": t0 - 10000,
         "state_trajectory": traj,
+        "control_trajectory": control_trajectory,
+        "control_metadata": control_metadata or {},
         "dialogue": dlg,
+        "control_sequence_events": control_sequence_events,
         "instructor_score": score,
         "instructor_comment": comment,
         "risk_outcome": risk_outcome,
     }
 
 
-def _segment_by_marks(session_id, states, marks, dialogue):
+def _segment_by_marks(session_id, states, controls, marks, dialogue, sequences=None, control_metadata=None):
     """C++ 插件：用 instructor_marks 的 event_start/event_end 配对为主事件源。"""
     events = []
     cur = None  # (name, t0)
@@ -84,17 +134,19 @@ def _segment_by_marks(session_id, states, marks, dialogue):
             cur = (m.get("event_name") or "unnamed", t)
         elif kind == "event_end" and cur is not None:
             name, t0 = cur
-            events.append(_make_event(session_id, name, t0, t, states, dialogue,
-                                      score=m.get("score"), comment=m.get("comment")))
+            events.append(_make_event(session_id, name, t0, t, states, controls, dialogue,
+                                      score=m.get("score"), comment=m.get("comment"),
+                                      sequences=sequences, control_metadata=control_metadata))
             cur = None
     if cur is not None:  # 会话中途结束、未点 Event End：截到末尾
         name, t0 = cur
         t1 = int(states[-1].get("t_ms", t0)) if states else t0
-        events.append(_make_event(session_id, name, t0, t1, states, dialogue))
+        events.append(_make_event(session_id, name, t0, t1, states, controls, dialogue,
+                                  sequences=sequences, control_metadata=control_metadata))
     return events
 
 
-def _segment_auto(session_id, raw_states, dialogue):
+def _segment_auto(session_id, raw_states, controls, dialogue, sequences=None, control_metadata=None):
     """Python data_collector：无 marks 时回退到 SOP 阶段 + 风险自动分段。"""
     from agent_core.copilot_core import FlightSnapshot
     from agent_core.copilot_situation import SituationInferenceEngine
@@ -132,7 +184,8 @@ def _segment_auto(session_id, raw_states, dialogue):
         if rep.stage_id != cur_stage:
             if cur_stage is not None:
                 events.append(_make_event(session_id, f"stage:{cur_stage}",
-                                          samples[stage_start][0], t_ms, raw_states, dialogue))
+                                          samples[stage_start][0], t_ms, raw_states, controls, dialogue,
+                                          sequences=sequences, control_metadata=control_metadata))
             cur_stage = rep.stage_id
             stage_start = i
         for r in sit.risks:
@@ -141,10 +194,12 @@ def _segment_auto(session_id, raw_states, dialogue):
         for r in list(active.keys()):
             if r not in sit.risks:
                 events.append(_make_event(session_id, f"risk:{r}", active.pop(r), t_ms,
-                                          raw_states, dialogue, risk_outcome=True))
+                                          raw_states, controls, dialogue, risk_outcome=True,
+                                          sequences=sequences, control_metadata=control_metadata))
     if cur_stage is not None:
         events.append(_make_event(session_id, f"stage:{cur_stage}",
-                                  samples[stage_start][0], samples[-1][0], raw_states, dialogue))
+                                  samples[stage_start][0], samples[-1][0], raw_states, controls, dialogue,
+                                  sequences=sequences, control_metadata=control_metadata))
     return events
 
 
@@ -154,13 +209,21 @@ def segment_session(session_id: str) -> int:
         print(f"[skip] session not found: {session_id}")
         return 0
     states = _load_jsonl(sd / "states.jsonl")
+    controls = _load_jsonl(sd / "controls.jsonl")
     marks = _load_jsonl(sd / "instructor_marks.jsonl")
     dialogue = _load_jsonl(sd / "dialogue.jsonl")
+    sequences = _load_jsonl(sd / "control_sequence_events.jsonl")
+    manifest = _load_json(sd / "manifest.json")
+    session_context = _load_json(sd / "session_context.json")
+    if not session_context:
+        raw_context = manifest.get("context")
+        session_context = raw_context if isinstance(raw_context, dict) else {}
+    control_metadata = _build_control_metadata(manifest, session_context)
     if marks:
-        events = _segment_by_marks(session_id, states, marks, dialogue)
+        events = _segment_by_marks(session_id, states, controls, marks, dialogue, sequences, control_metadata)
         mode = "instructor_marks"
     else:
-        events = _segment_auto(session_id, states, dialogue)
+        events = _segment_auto(session_id, states, controls, dialogue, sequences, control_metadata)
         mode = "auto(situation)"
     if not events:
         print(f"[skip] no events: {session_id}")

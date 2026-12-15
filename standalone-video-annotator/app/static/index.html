@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="不依赖数据采集会话的本地视频胜任力标注工具"
+    />
+    <title>视频胜任力标注台</title>
+    <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./styles.css?v=20260904-1" />
+    <script src="./app.js?v=20260908-1" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 28 28" role="img">
+              <path d="M7 5.5h14a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2Z" />
+              <path d="m12 10 6 4-6 4v-8Z" />
+            </svg>
+          </span>
+          <div>
+            <h1>视频胜任力标注台</h1>
+            <p>Standalone Competency Annotation</p>
+          </div>
+        </div>
+        <div class="local-status" title="数据只保存在本机目录">
+          <span class="status-dot"></span>
+          本地存储
+        </div>
+      </header>
+
+      <div class="body-layout">
+        <aside class="sidebar">
+          <section class="upload-card">
+            <div class="section-kicker">NEW PROJECT</div>
+            <h2>创建标注项目</h2>
+            <div class="create-mode" role="tablist" aria-label="项目来源">
+              <button id="videoModeTab" class="create-mode-button active" type="button" role="tab" aria-selected="true" aria-controls="videoUploadPane">视频文件</button>
+              <button id="sessionModeTab" class="create-mode-button" type="button" role="tab" aria-selected="false" aria-controls="sessionUploadPane">采集 Session</button>
+            </div>
+            <label class="field-label" for="projectTitle">项目名称（可选）</label>
+            <input
+              id="projectTitle"
+              class="text-input"
+              type="text"
+              maxlength="120"
+              placeholder="默认使用视频文件名"
+              autocomplete="off"
+            />
+            <div id="videoUploadPane" role="tabpanel" aria-labelledby="videoModeTab">
+              <div
+                id="dropZone"
+                class="drop-zone"
+                role="button"
+                tabindex="0"
+                aria-label="选择或拖入视频文件"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4" />
+                </svg>
+                <strong id="dropZoneTitle">选择或拖入视频</strong>
+                <span>MP4 · WebM · MOV · OGG · M4V · AVI</span>
+                <input
+                  id="videoFile"
+                  type="file"
+                  accept=".mp4,.m4v,.webm,.ogg,.ogv,.mov,.avi,video/mp4,video/webm,video/ogg,video/quicktime,video/x-msvideo"
+                  hidden
+                />
+              </div>
+            </div>
+            <div id="sessionUploadPane" class="session-upload-pane" role="tabpanel" aria-labelledby="sessionModeTab" hidden>
+              <button id="sessionFolderPicker" class="session-folder-picker" type="button">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7.5h7l2 2h9v9.5H3V7.5Z" /><path d="M3 7.5V5h7l2 2" /></svg>
+                <span><strong id="sessionFolderTitle">选择采集 Session 文件夹</strong><small>读取事件、时间戳及同步 WAV</small></span>
+              </button>
+              <input id="sessionFolder" type="file" webkitdirectory directory multiple hidden />
+              <div id="sessionBundleSummary" class="session-bundle-summary" hidden></div>
+              <label id="sessionVideoCandidateField" class="session-candidate-field" hidden>
+                <span>文件夹中的录像</span>
+                <select id="sessionVideoCandidate" class="select-input"></select>
+              </label>
+              <button id="sessionExternalVideoPicker" class="button secondary full" type="button" hidden>选择文件夹外的录像</button>
+              <input id="sessionExternalVideo" type="file" accept=".mp4,.m4v,.webm,.ogg,.ogv,.mov,.avi,video/mp4,video/webm,video/ogg,video/quicktime,video/x-msvideo" hidden />
+            </div>
+            <button id="uploadButton" class="button primary full" type="button" disabled>
+              创建标注项目
+            </button>
+            <div
+              id="uploadProgress"
+              class="upload-progress"
+              role="progressbar"
+              aria-label="视频上传进度"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+              hidden
+            >
+              <div class="progress-track"><span id="uploadProgressBar"></span></div>
+              <div class="progress-copy">
+                <span id="uploadProgressText">准备上传…</span>
+                <span id="uploadProgressPercent">0%</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="project-library">
+            <div class="library-heading">
+              <div>
+                <div class="section-kicker">LIBRARY</div>
+                <h2>标注项目</h2>
+              </div>
+              <button id="refreshProjects" class="icon-button" type="button" title="刷新项目列表">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7" />
+                </svg>
+              </button>
+            </div>
+            <div id="projectList" class="project-list" aria-live="polite"></div>
+          </section>
+        </aside>
+
+        <main class="main-content">
+          <section id="emptyState" class="empty-state">
+            <div class="empty-visual" aria-hidden="true">
+              <div class="film-frame frame-one"></div>
+              <div class="film-frame frame-two"></div>
+              <div class="play-orb">
+                <svg viewBox="0 0 24 24"><path d="m9 6 9 6-9 6V6Z" /></svg>
+              </div>
+            </div>
+            <div class="section-kicker">READY WHEN YOU ARE</div>
+            <h2>从任意视频开始标注</h2>
+            <p>上传本地视频，直接按视频自身时间轴选取片段并记录胜任力证据。</p>
+          </section>
+
+          <section id="workspace" class="workspace" hidden>
+            <div class="workspace-heading">
+              <div class="project-heading-copy">
+                <div class="eyebrow-row">
+                  <span class="section-kicker">ACTIVE PROJECT</span>
+                  <span id="saveState" class="save-state" aria-live="polite">已保存</span>
+                </div>
+                <h2 id="activeProjectTitle"></h2>
+                <p id="activeProjectMeta"></p>
+              </div>
+              <div class="heading-actions">
+                <button id="attachSession" class="button secondary" type="button">关联 Session</button>
+                <input id="attachSessionFolder" type="file" webkitdirectory directory multiple hidden />
+                <a id="exportJson" class="button secondary" href="#" download>导出 JSON</a>
+                <a id="exportCsv" class="button secondary" href="#" download>导出 CSV</a>
+              </div>
+            </div>
+
+            <section class="participant-panel" aria-labelledby="participantMetadataTitle">
+              <div class="participant-panel-heading">
+                <div>
+                  <div class="section-kicker">PARTICIPANT RECORD</div>
+                  <h3 id="participantMetadataTitle">被试与训练信息</h3>
+                </div>
+                <p>仅填写研究匿名编号，不要录入姓名、学号等直接身份信息。</p>
+              </div>
+              <form id="participantMetadataForm" class="participant-metadata-form">
+                <label class="single-field">
+                  <span>学员匿名编号</span>
+                  <input id="participantId" class="text-input" maxlength="120" autocomplete="off" placeholder="如：STU-001" />
+                </label>
+                <label class="single-field">
+                  <span>训练阶段</span>
+                  <input id="trainingStage" class="text-input" maxlength="200" autocomplete="off" placeholder="如：基础阶段" />
+                </label>
+                <label class="single-field">
+                  <span>经验水平</span>
+                  <input id="experienceLevel" class="text-input" maxlength="200" autocomplete="off" placeholder="如：初级 / 80 小时" />
+                </label>
+                <label class="single-field">
+                  <span>教员匿名编号</span>
+                  <input id="instructorId" class="text-input" maxlength="120" autocomplete="off" placeholder="如：INS-003" />
+                </label>
+                <label class="single-field">
+                  <span>机组角色</span>
+                  <input id="crewRole" class="text-input" maxlength="100" autocomplete="off" placeholder="如：PF / PM" />
+                </label>
+                <button id="saveParticipantMetadata" class="button secondary" type="submit">保存被试信息</button>
+              </form>
+            </section>
+
+            <section class="player-card">
+              <div class="video-stage">
+                <video id="videoPlayer" preload="metadata" playsinline></video>
+                <div id="videoMessage" class="video-message" role="alert" hidden>
+                  <strong>浏览器无法播放这个视频编码</strong>
+                  <span>建议转换为 H.264 + AAC 编码的 MP4 后重新上传。</span>
+                </div>
+              </div>
+
+              <div class="transport">
+                <button id="backButton" class="transport-button" type="button" title="后退 5 秒">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m11 7-5 5 5 5M18 7l-5 5 5 5" /></svg>
+                </button>
+                <button
+                  id="playButton"
+                  class="play-button"
+                  type="button"
+                  aria-label="播放"
+                  aria-pressed="false"
+                  title="播放"
+                >
+                  <svg class="play-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 9 6-9 6V6Z" /></svg>
+                  <svg class="pause-icon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M8 6v12M16 6v12" /></svg>
+                </button>
+                <button id="forwardButton" class="transport-button" type="button" title="前进 5 秒">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m13 7 5 5-5 5M6 7l5 5-5 5" /></svg>
+                </button>
+                <span id="currentTime" class="time-code">00:00.0</span>
+                <span class="time-divider">/</span>
+                <span id="totalTime" class="time-code muted">00:00.0</span>
+                <button id="audioToggle" class="audio-toggle" type="button" aria-pressed="false" title="Session WAV 不可用" disabled>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 10v4h3l4 3V7l-4 3H5Z" /><path class="audio-wave" d="M16 9.5a4 4 0 0 1 0 5M18.5 7a7.5 7.5 0 0 1 0 10" /></svg>
+                  <span id="audioStatus">WAV unavailable</span>
+                </button>
+                <audio id="sessionAudio" preload="metadata" hidden></audio>
+                <div class="transport-spacer"></div>
+                <label class="speed-label" for="playbackRate">速度</label>
+                <select id="playbackRate" class="select-input compact">
+                  <option value="0.5">0.5×</option>
+                  <option value="0.75">0.75×</option>
+                  <option value="1" selected>1×</option>
+                  <option value="1.25">1.25×</option>
+                  <option value="1.5">1.5×</option>
+                  <option value="2">2×</option>
+                </select>
+              </div>
+
+              <div class="timeline-shell">
+                <div class="timeline-labels">
+                  <span>VIDEO TIMELINE</span>
+                  <span>拖动选择区间 · 单击跳转</span>
+                </div>
+                <div
+                  id="timeline"
+                  class="timeline"
+                  role="slider"
+                  tabindex="0"
+                  aria-label="视频时间轴"
+                  aria-valuemin="0"
+                  aria-valuenow="0"
+                >
+                  <div id="timelineAnnotations" class="timeline-annotations"></div>
+                  <div id="draftRange" class="draft-range" hidden></div>
+                  <div id="playhead" class="playhead"><span></span></div>
+                </div>
+                <div class="timeline-scale">
+                  <span>00:00</span><span id="timelineQuarter">--:--</span>
+                  <span id="timelineHalf">--:--</span><span id="timelineThreeQuarter">--:--</span>
+                  <span id="timelineEnd">--:--</span>
+                </div>
+                <div class="source-events-section">
+                  <div class="source-events-heading">
+                    <span>INSTRUCTOR EVENTS</span>
+                    <span id="sourceEventsStatus">未关联采集 Session</span>
+                  </div>
+                  <div id="sourceEventTrack" class="source-event-track" role="list" aria-label="教官事件时间轴">
+                    <span class="source-event-empty">关联采集 Session 后显示事件</span>
+                  </div>
+                  <div id="sourceEventSelection" class="source-event-selection" hidden>
+                    <div>
+                      <strong id="sourceEventSelectionTitle"></strong>
+                      <span id="sourceEventSelectionMeta"></span>
+                    </div>
+                    <button id="useSourceEventInterval" class="button secondary compact-button" type="button" disabled>Use interval</button>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <section id="alignmentPanel" class="alignment-panel" hidden>
+              <div class="alignment-heading">
+                <div>
+                  <div class="section-kicker">TIME ALIGNMENT</div>
+                  <strong>Session 与视频对齐</strong>
+                </div>
+                <span id="alignmentStatus" class="alignment-status">未对齐</span>
+              </div>
+              <div class="alignment-controls">
+                <label class="alignment-input">
+                  <span>Session T+</span>
+                  <input id="alignmentSessionTime" class="text-input" type="text" inputmode="decimal" placeholder="00:00.0" autocomplete="off" />
+                </label>
+                <div class="alignment-current">
+                  <span>当前视频帧</span>
+                  <strong id="alignmentMediaTime">00:00.0</strong>
+                </div>
+                <button id="addAlignmentAnchor" class="button secondary" type="button">Set anchor</button>
+              </div>
+              <div id="syncMarkerSuggestions" class="sync-marker-suggestions" hidden></div>
+              <div id="alignmentAnchors" class="alignment-anchor-list"></div>
+              <div id="alignmentWarning" class="alignment-warning" role="status"></div>
+              <div class="alignment-actions">
+                <button id="resetAlignment" class="text-button" type="button">Reset</button>
+                <button id="confirmAlignment" class="button primary" type="button" disabled>Confirm alignment</button>
+              </div>
+            </section>
+
+            <section class="range-card">
+              <div class="range-copy">
+                <div class="section-kicker">SEGMENT SELECTION</div>
+                <strong>标注时间段</strong>
+                <span>可在时间轴拖动，也可用当前播放位置设置端点</span>
+              </div>
+              <div class="range-controls">
+                <button id="setStart" class="range-button" type="button">
+                  <span>设为起点</span><strong id="draftStart">--:--.-</strong>
+                </button>
+                <span class="range-arrow">→</span>
+                <button id="setEnd" class="range-button" type="button">
+                  <span>设为终点</span><strong id="draftEnd">--:--.-</strong>
+                </button>
+                <span id="draftDuration" class="duration-pill">未选择</span>
+                <button id="clearRange" class="text-button" type="button">清除</button>
+              </div>
+            </section>
+
+            <div class="annotation-layout">
+              <section class="panel annotation-editor">
+                <div class="panel-heading">
+                  <div>
+                    <div class="section-kicker">EVIDENCE</div>
+                    <h3 id="annotationFormTitle">添加胜任力标注</h3>
+                  </div>
+                  <button id="cancelEdit" class="text-button" type="button" hidden>取消编辑</button>
+                </div>
+
+                <form id="annotationForm">
+                  <div id="sourceEventReference" class="source-event-reference" hidden>
+                    <span>引用教官事件：<strong id="sourceEventReferenceLabel"></strong></span>
+                    <button id="clearSourceEventReference" class="text-button" type="button">清除引用</button>
+                  </div>
+                  <fieldset class="competency-fieldset">
+                    <legend>胜任力证据标记</legend>
+                    <p class="field-help">每项选择“体现”“未体现”或“不相关”。</p>
+                    <div id="competencyFlags" class="competency-flags"></div>
+                  </fieldset>
+
+                  <label class="textarea-field">
+                    <span>当前视频素材事件</span>
+                    <small>当前片段发生了什么关键事件？存在什么潜在的 TEM 风险？</small>
+                    <textarea id="videoEvent" maxlength="20000" rows="3" placeholder="描述视频中的关键节点或情境…"></textarea>
+                  </label>
+
+                  <label class="textarea-field">
+                    <span>客观行为证据</span>
+                    <small>记录学员说了什么、怎么说，以及可观察到的行为；只陈述事实。</small>
+                    <textarea id="objectiveEvidence" maxlength="20000" rows="4" placeholder="记录可以直接观察和复核的行为证据…"></textarea>
+                  </label>
+
+                  <label class="textarea-field">
+                    <span>胜任力推理逻辑</span>
+                    <small>说明上述证据如何支持你对胜任力表现的判断。</small>
+                    <textarea id="competencyReasoning" maxlength="20000" rows="4" placeholder="说明证据与胜任力判断之间的关系…"></textarea>
+                  </label>
+
+                  <label class="textarea-field">
+                    <span>期望的理想表现</span>
+                    <small>理想状态下，成熟学员在此处应如何分析、决策或沟通？</small>
+                    <textarea id="idealDiscussion" maxlength="20000" rows="4" placeholder="描述更理想的处理方式…"></textarea>
+                  </label>
+
+                  <div class="form-footer">
+                    <span id="annotationValidation" class="validation-copy">请先选择有效的时间段</span>
+                    <button id="saveAnnotation" class="button primary" type="submit" disabled>保存标注</button>
+                  </div>
+                </form>
+              </section>
+
+              <div class="right-column">
+                <section class="panel annotation-list-panel">
+                  <div class="panel-heading">
+                    <div>
+                      <div class="section-kicker">SEGMENTS</div>
+                      <h3>已标注片段 <span id="annotationCount" class="count-badge">0</span></h3>
+                    </div>
+                    <select id="annotationSort" class="select-input compact" aria-label="标注排序">
+                      <option value="time">按时间</option>
+                      <option value="newest">最新添加</option>
+                    </select>
+                  </div>
+                  <div id="annotationList" class="annotation-list"></div>
+                </section>
+
+                <section class="panel scoring-panel">
+                  <div class="panel-heading">
+                    <div>
+                      <div class="section-kicker">OVERALL REVIEW</div>
+                      <h3>总体胜任力评分</h3>
+                    </div>
+                  </div>
+                  <form id="scoringForm">
+                    <label class="single-field">
+                      <span>标注员</span>
+                      <input id="instructorName" class="text-input" maxlength="100" placeholder="姓名或编号" />
+                    </label>
+                    <div id="dimensionScores" class="dimension-scores"></div>
+                    <label class="textarea-field compact-area">
+                      <span>总体评价</span>
+                      <textarea id="overallComment" maxlength="50000" rows="4" placeholder="综合评价与改进建议…"></textarea>
+                    </label>
+                    <button class="button secondary full" type="submit">保存总体评分</button>
+                  </form>
+                </section>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <div id="toastRegion" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+  </body>
+</html>

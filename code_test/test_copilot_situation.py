@@ -4,6 +4,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+from agent_core.aircraft_profile import AircraftProfile
 from agent_core.copilot_core import FlightSnapshot
 from agent_core.copilot_situation import SituationInferenceEngine, compute_trend_metrics
 
@@ -21,6 +22,7 @@ def snap(
     on_ground: float | None = None,
     gear: float = 1.0,
     roll: float = 0.0,
+    pitch: float = 5.0,
 ) -> FlightSnapshot:
     return FlightSnapshot(
         timestamp_s=t,
@@ -29,7 +31,7 @@ def snap(
         airspeed_kts=ias,
         ground_speed_kts=gs,
         vertical_speed_fpm=vsi,
-        pitch_deg=5.0,
+        pitch_deg=pitch,
         roll_deg=roll,
         heading_true_deg=90.0,
         gear_ratio=gear,
@@ -92,6 +94,73 @@ class TestCopilotSituation(unittest.TestCase):
         engine = SituationInferenceEngine()
         s = engine.infer(win10[-1], win10, win10)
         self.assertTrue(len(s.risks) > 0)
+
+    def test_risk_envelope_comes_from_aircraft_profile(self):
+        now = time.time()
+        profile = AircraftProfile(
+            profile_id="synthetic-narrow-envelope-v1",
+            aircraft_name="Synthetic narrow-envelope aircraft",
+            min_airspeed_kts=90.0,
+            max_airspeed_kts=120.0,
+            normal_max_bank_deg=10.0,
+            protection_bank_deg=15.0,
+            min_pitch_deg=-3.0,
+            max_pitch_deg=6.0,
+            max_vertical_speed_fpm=500.0,
+            climb_airspeed_kts=100.0,
+            descent_airspeed_kts=110.0,
+        )
+        sample = snap(
+            t=now,
+            alt_ft=2000,
+            ias=80,
+            gs=78,
+            vsi=600,
+            thr_used=0.5,
+            on_ground=0.0,
+            radio_alt=1000.0,
+            roll=16.0,
+            pitch=7.0,
+        )
+
+        custom = SituationInferenceEngine(profile).infer(sample, [sample], [sample])
+        default = SituationInferenceEngine().infer(sample, [sample], [sample])
+
+        self.assertIn("stall_risk", custom.risks)
+        self.assertIn("bank_limit_exceeded", custom.risks)
+        self.assertIn("pitch_limit_exceeded", custom.risks)
+        self.assertIn("vertical_speed_limit_exceeded", custom.risks)
+        self.assertNotIn("stall_risk", default.risks)
+        self.assertNotIn("bank_limit_exceeded", default.risks)
+        self.assertNotIn("pitch_limit_exceeded", default.risks)
+        self.assertNotIn("vertical_speed_limit_exceeded", default.risks)
+
+    def test_overspeed_threshold_comes_from_aircraft_profile(self):
+        now = time.time()
+        profile = AircraftProfile(
+            profile_id="synthetic-low-speed-v1",
+            aircraft_name="Synthetic low-speed aircraft",
+            min_airspeed_kts=50.0,
+            max_airspeed_kts=120.0,
+            climb_airspeed_kts=75.0,
+            descent_airspeed_kts=95.0,
+        )
+        sample = snap(
+            t=now,
+            alt_ft=2000,
+            ias=130,
+            gs=128,
+            vsi=0,
+            thr_used=0.5,
+            on_ground=0.0,
+            radio_alt=1000.0,
+        )
+
+        custom = SituationInferenceEngine(profile).infer(sample, [sample], [sample])
+        default = SituationInferenceEngine().infer(sample, [sample], [sample])
+
+        self.assertIn("overspeed_risk", custom.risks)
+        self.assertNotIn("overspeed_risk", default.risks)
 
 
 if __name__ == "__main__":

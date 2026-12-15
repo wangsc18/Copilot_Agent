@@ -14,9 +14,22 @@
 | `states.jsonl` | 2 Hz | 飞行状态快照（姿态/速度/发动机/环境等 dataref）：`{"t_ms":...,"datarefs":{...}}` |
 | `input_events.jsonl` | 事件驱动 | 动作变化事件，**工具词汇**：控制通道变化 `{"t_ms":...,"tool":"set_throttle","value":..}` + 离散系统事件（自动驾驶/无线电/灯光） |
 | `instructor_marks.jsonl` | 教官操作 | 事件开始/结束 + 可选打分：`{"t_ms":...,"kind":"event_start\|event_end","event_name":...,"score":...}` |
-| `manifest.json` | 会话开始 | session_id、起始时间戳、dataref/control 数量 |
+| `manifest.json` | 会话开始 | session_id、起始时间戳、协议版本、10 Hz 采样率，以及每个控制通道实际解析到的 dataref |
 
-`controls.jsonl` 的 8 个通道 = xpc `sendCTRL` 能写的全部操作（摇杆 pitch/roll/yaw、油门、减速板、襟翼、起落架手柄）+ 停留刹，直接对应模型的动作空间（`parkbrake:0` = 松刹 = agent 的 `release_brakes`）。dataref 取 XPC 与人类操纵杆写入的同一批（已核实）。`t_ms` 为 epoch 毫秒，用于与录像对齐。
+`controls.jsonl` 的 8 个通道 = xpc `sendCTRL` 能写的全部操作（摇杆 pitch/roll/yaw、油门、减速板、襟翼、起落架手柄）+ 停留刹，直接对应 `ControlSequencePlan` 的固定向量顺序。油门记录驾驶舱 actuator/command，而不是受发动机状态影响的 `throttle_used_ratio`。`manifest.json` 中 `control_schema_version:2` 和 `control_semantics:"commanded_controls"` 是训练管线接受数据的必要依据；旧插件数据默认进入人工复核，不能直接作为 SFT 正样本。`t_ms` 为 epoch 毫秒，用于与录像对齐。
+
+任务信息可在回传数据后写入同一会话目录的 `session_context.json`：
+
+```json
+{
+  "task_text": "Maintain heading 270 and recover from the injected failure",
+  "mission_brief": "C172 recurrent training",
+  "training_subject": "engine failure",
+  "event_type_observable": true
+}
+```
+
+`event_type_observable` 只能在部署时确实能获得特情类型时设为 `true`；否则离线事件名仅用于评分和分桶，不进入训练输入。
 
 ## 教官使用流程（独立弹出窗口，纯点击操作）
 

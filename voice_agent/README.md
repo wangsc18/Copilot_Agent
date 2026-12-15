@@ -53,6 +53,9 @@ OpenAI:
 
 Volcengine:
 - `VOLCENGINE_APP_ID`
-- `VOLCENGINE_ACCESS_TOKEN`
+- `VOLCENGINE_ACCESS_KEY`
 - `VOLCENGINE_REALTIME_URL` (default `wss://openspeech.bytedance.com/api/v3/realtime/dialogue`)
 
+Audio:
+- `VOICE_SAMPLE_RATE_HZ` (ASR input, default `16000`)
+- `VOICE_TTS_SAMPLE_RATE_HZ` (PCM TTS output, default `24000`)

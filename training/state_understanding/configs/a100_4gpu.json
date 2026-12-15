@@ -1,0 +1,16 @@
+{
+  "model": "Qwen/Qwen3-8B",
+  "revision": "main",
+  "quantization": "none",
+  "world_size": 4,
+  "max_length": 8192,
+  "epochs": 1,
+  "batch_size": 1,
+  "gradient_accumulation_steps": 8,
+  "learning_rate": 0.0001,
+  "warmup_ratio": 0.05,
+  "lora_rank": 16,
+  "lora_alpha": 32,
+  "lora_dropout": 0.05,
+  "seed": 42
+}

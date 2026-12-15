@@ -18,6 +18,7 @@ class ProactiveEvent:
     risks: list[str]
     key_metrics: dict[str, float | None]
     triggered_at: float = field(default_factory=time.time)
+    semantic_context: dict | None = None
 
 
 @dataclass
@@ -123,4 +124,3 @@ class ProactiveWatchdog:
         if risk in {"overspeed_risk", "unstable_approach"}:
             return "medium"
         return "low"
-

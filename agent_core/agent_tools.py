@@ -3,26 +3,47 @@
 """Backend tool bridge and fast command router.
 
 Core responsibilities:
-- Parse low-risk, high-confidence commands in the fast path.
-- Expose guarded X-Plane tools to the slow LLM tool loop.
+- Parse high-confidence commands in the legacy fast path.
+- Execute ControlSequencePlan writes directly during architecture testing.
 - Keep all aircraft state reads and control writes behind AgentToolBridge.
 
 The UI and voice layers should not read or write X-Plane directly.
 """
 
 import json
+import os
 import re
-from dataclasses import asdict, dataclass, field
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-import time
 
+from .aircraft_profile import AircraftProfile, ReactivePolicyTuning
+from .background_tools import BackgroundToolRunner
+from .control_authority import ControlRuntimeMode
+from .control_backend import ControlBackend
+from .control_sequence import parse_control_plan
+from .control_sequence_runtime import ControlSequenceRuntime
 from .copilot_core import Action, ActionPlan, ActionType, ControlMode
 from .copilot_guard_executor import ActionExecutor, ActionGuard
 from .copilot_situation import SituationInferenceEngine
 from .copilot_state_monitor import FlightStateMonitor
-from .background_tools import BackgroundToolRunner
+from .flight_policy import flight_policy_tool_schema, parse_flight_policy
+from .flight_policy_runtime import FlightPolicyRuntime
+from .jev_control import jev_goal_tool_schema, parse_jev_goal
+from .jev_control_runtime import JevControlRuntime
+from .live_state_summary import LiveStateSummary
+from .navigation_context import (
+    build_navigation_context,
+    compact_snapshot,
+    format_navigation_query,
+)
 from .sop_workflow import SopWorkflowEngine
+from .timed_control_program import (
+    compile_timed_control_program,
+    timed_control_tool_schema,
+)
+from .utterance_analysis import UtteranceAct, UtteranceAnalysis, analyze_utterance
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
@@ -31,6 +52,25 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     if start < 0 or end <= start:
         raise ValueError("No JSON object found in model output.")
     return json.loads(text[start : end + 1])
+
+
+def parse_tool_arguments_object(text: str) -> dict[str, Any]:
+    """Parse one tool object with narrowly scoped provider-suffix compatibility."""
+
+    raw = (text or "{}").strip()
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        try:
+            value, end = json.JSONDecoder().raw_decode(raw)
+        except json.JSONDecodeError:
+            raise
+        trailing = raw[end:].strip()
+        if trailing not in {"'", '"', "}"}:
+            raise
+    if not isinstance(value, dict):
+        raise TypeError("tool arguments must be an object")
+    return value
 
 
 def parse_agent_payload(text: str) -> tuple[str, str]:
@@ -82,7 +122,21 @@ class FastActionPolicy:
 
 @dataclass
 class FastPathPolicy:
-    state_query_keywords: list[str] = field(default_factory=lambda: ["状态", "state", "phase", "当前情况", "现在情况", "飞行状态", "风险", "risks"])
+    state_query_keywords: list[str] = field(
+        default_factory=lambda: [
+            "状态",
+            "state",
+            "phase",
+            "当前情况",
+            "现在情况",
+            "飞行状态",
+            "风险",
+            "risks",
+            "播报",
+            "报告",
+            "report",
+        ]
+    )
     action_policies: dict[str, FastActionPolicy] = field(default_factory=dict)
     max_abs_target_pitch_deg_fast: float = 10.0
     max_heading_delta_deg_fast: float = 45.0
@@ -172,8 +226,19 @@ def _log_agent_action(plan, latest, situation, guard_result, exec_result, result
         pass
 
 
+def _log_control_sequence_event(event: Any) -> None:
+    try:
+        from .data_collector import get_collector
+
+        collector = get_collector()
+        if collector is not None:
+            collector.log_control_sequence_event(event)
+    except Exception:
+        pass
+
+
 class AgentToolBridge:
-    """Single backend authority for flight state reads and guarded control writes."""
+    """Backend entry point for state reads, direct sequences, and legacy tools."""
 
     def __init__(
         self,
@@ -183,34 +248,424 @@ class AgentToolBridge:
         guard: ActionGuard,
         executor: ActionExecutor,
         workflow_engine: SopWorkflowEngine | None = None,
+        control_mode: ControlRuntimeMode | None = None,
+        control_backend: str | ControlBackend | None = None,
+        aircraft_profile: AircraftProfile | None = None,
     ) -> None:
         self.monitor = monitor
+        self.state_summary = LiveStateSummary(monitor)
         self.situation_engine = situation_engine
         self.guard = guard
         self.executor = executor
         self.workflow_engine = workflow_engine
         self.background = BackgroundToolRunner()
+        self.control_backend = ControlBackend.from_value(control_backend)
+        self.aircraft_profile = aircraft_profile or AircraftProfile()
+        if self.control_backend == ControlBackend.JEV_CONTROL:
+            low_level = os.getenv("JEV_LOW_LEVEL", "direct").strip().lower()
+            runtime_class = JevControlRuntime
+            runtime_options = {}
+            if low_level == "autopilot":
+                from .jev_autopilot_runtime import JevAutopilotRuntime
+                from .flight_skills import skills_enabled
+                from .xplane_autopilot import XPlaneAutopilot
+                runtime_class = JevAutopilotRuntime
+                if skills_enabled():
+                    from .flight_skill_runtime import FlightSkillRuntime
+                    runtime_class = FlightSkillRuntime
+                runtime_options["autopilot"] = XPlaneAutopilot(
+                    xp_host=self.executor.xp_host, xp_port=self.executor.xp_port,
+                    timeout_ms=self.executor.timeout_ms)
+            elif low_level != "direct":
+                raise ValueError("JEV_LOW_LEVEL must be direct or autopilot")
+            self.control_runtime = runtime_class(
+                read_state=self.monitor.get_latest,
+                read_summary=self.state_summary.read,
+                write_action=self._exec_write_action,
+                mode=control_mode,
+                control_signs=tuple(getattr(self.executor, name, 1.0) for name in
+                                    ("pitch_cmd_sign", "roll_cmd_sign", "rudder_cmd_sign")),
+                on_event=_log_control_sequence_event,
+                **runtime_options,
+            )
+        elif self.control_backend == ControlBackend.REACTIVE_POLICY:
+            max_state_age_env = os.getenv("CONTROL_POLICY_MAX_STATE_AGE_S")
+            self.control_runtime = FlightPolicyRuntime(
+                read_state=self.monitor.get_latest,
+                write_action=self._exec_write_action,
+                mode=control_mode,
+                tuning=self.aircraft_profile.reactive_policy,
+                max_state_age_s=(
+                    float(max_state_age_env) if max_state_age_env else None
+                ),
+                on_event=_log_control_sequence_event,
+            )
+        else:
+            # Timed code is compiled into the existing deterministic sequence runtime.
+            self.control_runtime = ControlSequenceRuntime(
+                write_action=self._exec_write_action,
+                mode=control_mode,
+                replan_lead_s=float(os.getenv("CONTROL_REPLAN_LEAD_S", "3.0")),
+                grace_s=float(os.getenv("CONTROL_REPLAN_GRACE_S", "0.5")),
+                on_event=_log_control_sequence_event,
+            )
+
+    @property
+    def control_tool_name(self) -> str:
+        return self.control_backend.tool_name
+
+    @property
+    def legacy_control_enabled(self) -> bool:
+        return (os.getenv("COPILOT_ENABLE_LEGACY_TOOLS") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+    def start(self) -> None:
+        self.control_runtime.start()
+
+    def stop(self) -> None:
+        self.control_runtime.stop()
+
+    def authorize_user_task(
+        self,
+        prompt: str,
+        *,
+        source: str = "pilot",
+        confirmed_control_intent: bool = False,
+        analysis: UtteranceAnalysis | None = None,
+    ) -> dict[str, Any] | None:
+        current_task = self.control_runtime.current_task()
+        analysis = analysis or analyze_utterance(
+            prompt,
+            has_active_task=current_task is not None,
+        )
+        # Kept for call compatibility. Authority is granted only by the structured
+        # utterance result, so a caller cannot turn a question into a command.
+        _ = confirmed_control_intent
+        if (
+            analysis.has(UtteranceAct.CANCEL)
+            or analysis.is_explanatory_only
+            or not analysis.requests_control
+        ):
+            return None
+        is_task_update = current_task is not None
+        authorization = self.control_runtime.authorize_task(prompt, source=source)
+        return {
+            "task_id": authorization.task_id,
+            "description": authorization.description,
+            "expires_at_s": authorization.expires_at_s,
+            "generation": authorization.generation,
+            "kind": "task_update" if is_task_update else "new_task",
+            "previous_description": authorization.previous_description,
+            "previous_plan": authorization.previous_plan,
+        }
+
+    def control_status(self) -> dict[str, Any]:
+        status = self.control_runtime.status()
+        status.setdefault("backend", self.control_backend.value)
+        status.setdefault("active_artifact", status.get("active_plan"))
+        return status
+
+    def planning_context(self, context: dict[str, Any]) -> dict[str, Any]:
+        context["aircraft_profile"] = self.aircraft_profile.to_dict()
+        if getattr(self.control_runtime, "low_level", None) == "autopilot":
+            # This legacy envelope belongs to the old in-air maneuver executor, not departure skills.
+            context["aircraft_profile"].pop("allowed_phases", None)
+        aircraft = os.getenv("COPILOT_PLANNING_AIRCRAFT", "").strip()
+        if self.control_backend == ControlBackend.JEV_CONTROL and aircraft and aircraft.upper() not in {"C172", "C172SP"}:
+            context["aircraft_profile"] = {
+                "aircraft_icao": aircraft, "source": "experiment_configuration",
+                "performance_limits_available": False,
+            }
+            # The legacy C172 classifier/workflow is not valid for this experiment's aircraft.
+            if context.get("available", True):
+                context.update(phase="unclassified", confidence=0.0, evidence=[], risks=[], workflow=None)
+        return context
+
+    def _backend_mismatch(self, requested_backend: ControlBackend) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "error": "control_backend_mismatch",
+            "active_backend": self.control_backend.value,
+            "requested_backend": requested_backend.value,
+        }
+
+    def submit_control_sequence(
+        self,
+        arguments: dict[str, Any],
+        *,
+        expected_task_generation: int | None = None,
+        predecessor_plan_id: str | None = None,
+        replace_active: bool = False,
+    ) -> dict[str, Any]:
+        if self.control_backend != ControlBackend.SEQUENCE:
+            return self._backend_mismatch(ControlBackend.SEQUENCE)
+        if self.control_runtime.current_task() is None:
+            return {"ok": False, "error": "task_not_authorized"}
+        try:
+            plan = parse_control_plan(arguments)
+        except (TypeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "error": "invalid_control_plan",
+                "detail": str(exc),
+            }
+        return self.control_runtime.submit(
+            plan,
+            expected_task_generation=expected_task_generation,
+            predecessor_plan_id=predecessor_plan_id,
+            replace_active=replace_active,
+        )
+
+    def submit_timed_control_program(
+        self,
+        arguments: dict[str, Any],
+        *,
+        expected_task_generation: int | None = None,
+        predecessor_plan_id: str | None = None,
+        replace_active: bool = False,
+    ) -> dict[str, Any]:
+        if self.control_backend != ControlBackend.TIMED_CODE:
+            return self._backend_mismatch(ControlBackend.TIMED_CODE)
+        if self.control_runtime.current_task() is None:
+            return {"ok": False, "error": "task_not_authorized"}
+        try:
+            plan = compile_timed_control_program(arguments)
+        except (TypeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "error": "invalid_timed_control_program",
+                "detail": str(exc),
+            }
+        result = self.control_runtime.submit(
+            plan,
+            expected_task_generation=expected_task_generation,
+            predecessor_plan_id=predecessor_plan_id,
+            replace_active=replace_active,
+        )
+        result.setdefault("backend", self.control_backend.value)
+        return result
+
+    def submit_flight_policy(
+        self,
+        arguments: dict[str, Any],
+        *,
+        expected_task_generation: int | None = None,
+        predecessor_plan_id: str | None = None,
+        replace_active: bool = False,
+    ) -> dict[str, Any]:
+        if self.control_backend != ControlBackend.REACTIVE_POLICY:
+            return self._backend_mismatch(ControlBackend.REACTIVE_POLICY)
+        if self.control_runtime.current_task() is None:
+            return {"ok": False, "error": "task_not_authorized"}
+        try:
+            policy = parse_flight_policy(
+                arguments,
+                tuning=self.aircraft_profile.reactive_policy,
+            )
+        except (TypeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "error": "invalid_flight_policy",
+                "detail": str(exc),
+            }
+        return self.control_runtime.submit(
+            policy,
+            expected_task_generation=expected_task_generation,
+            predecessor_plan_id=predecessor_plan_id,
+            replace_active=replace_active,
+        )
+
+    def submit_jev_goal(self, arguments: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if self.control_backend != ControlBackend.JEV_CONTROL:
+            return self._backend_mismatch(ControlBackend.JEV_CONTROL)
+        try:
+            if arguments.get("update") == "keep" and getattr(self.control_runtime, "supports_skill_policy", False):
+                return self.control_runtime.keep(arguments, **kwargs)
+            goal = parse_jev_goal(arguments)
+        except (TypeError, ValueError) as exc:
+            return {"ok": False, "error": "invalid_jev_goal", "detail": str(exc)}
+        return self.control_runtime.submit(goal, **kwargs)
+
+    def submit_control_artifact(
+        self,
+        arguments: dict[str, Any],
+        *,
+        expected_task_generation: int | None = None,
+        predecessor_plan_id: str | None = None,
+        replace_active: bool = False,
+        expected_stage_revision: int | None = None,
+    ) -> dict[str, Any]:
+        submit = {
+            ControlBackend.SEQUENCE: self.submit_control_sequence,
+            ControlBackend.TIMED_CODE: self.submit_timed_control_program,
+            ControlBackend.REACTIVE_POLICY: self.submit_flight_policy,
+            ControlBackend.JEV_CONTROL: self.submit_jev_goal,
+        }[self.control_backend]
+        stage_check = ({"expected_stage_revision": expected_stage_revision}
+                       if expected_stage_revision is not None and self.control_backend == ControlBackend.JEV_CONTROL else {})
+        return submit(
+            arguments,
+            expected_task_generation=expected_task_generation,
+            predecessor_plan_id=predecessor_plan_id,
+            replace_active=replace_active,
+            **stage_check,
+        )
+
+    def replace_control_task(
+        self,
+        prompt: str,
+        arguments: dict[str, Any],
+        *,
+        source: str = "control_planner",
+        expected_current_generation: int | None,
+    ) -> dict[str, Any]:
+        """Validate a candidate artifact before atomically replacing its task."""
+
+        if self.control_backend == ControlBackend.SEQUENCE:
+            invalid_error = "invalid_control_plan"
+        elif self.control_backend == ControlBackend.TIMED_CODE:
+            invalid_error = "invalid_timed_control_program"
+        elif self.control_backend == ControlBackend.JEV_CONTROL:
+            invalid_error = "invalid_jev_goal"
+        else:
+            invalid_error = "invalid_flight_policy"
+
+        try:
+            if self.control_backend == ControlBackend.SEQUENCE:
+                artifact = parse_control_plan(arguments)
+            elif self.control_backend == ControlBackend.TIMED_CODE:
+                artifact = compile_timed_control_program(arguments)
+            elif self.control_backend == ControlBackend.JEV_CONTROL:
+                artifact = parse_jev_goal(arguments)
+            else:
+                artifact = parse_flight_policy(
+                    arguments,
+                    tuning=self.aircraft_profile.reactive_policy,
+                )
+        except (TypeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "error": invalid_error,
+                "detail": str(exc),
+            }
+        result = self.control_runtime.authorize_and_submit(
+            prompt,
+            artifact,
+            source=source,
+            expected_current_generation=expected_current_generation,
+        )
+        result.setdefault("backend", self.control_backend.value)
+        return result
+
+    def handle_control_cancel_command(
+        self,
+        prompt: str,
+        *,
+        analysis: UtteranceAnalysis | None = None,
+    ) -> dict[str, Any] | None:
+        analysis = analysis or analyze_utterance(
+            prompt,
+            has_active_task=self.control_runtime.current_task() is not None,
+        )
+        if not analysis.has(UtteranceAct.CANCEL):
+            return None
+        self.control_runtime.request_cancel(source="explicit_command")
+        return {
+            "ok": True,
+            "authority": "control_cancelled",
+            "message": "control_sequence_cancelled",
+        }
 
     @staticmethod
-    def tool_schemas() -> list[dict[str, Any]]:
-        return [
-            {"type": "function", "function": {"name": "get_flight_state", "description": "Read current aircraft state and inferred phase/risks from X-Plane monitor.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
-            {"type": "function", "function": {"name": "set_throttle", "description": "Set throttle command in range [-1.0, 1.0]. Positive values increase thrust.", "parameters": {"type": "object", "properties": {"value": {"type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Throttle ratio in [-1,1]."}}, "required": ["value"], "additionalProperties": False}}},
-            {"type": "function", "function": {"name": "set_roll_cmd", "description": "Set roll command in range [-1.0, 1.0]. Positive values bank right, negative bank left.", "parameters": {"type": "object", "properties": {"value": {"type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Roll command in [-1,1]."}}, "required": ["value"], "additionalProperties": False}}},
-            {"type": "function", "function": {"name": "set_pitch_cmd", "description": "Set pitch command in range [-0.5, 0.5]. Positive values pitch up.", "parameters": {"type": "object", "properties": {"value": {"type": "number", "minimum": -0.5, "maximum": 0.5, "description": "Pitch command in [-0.5,0.5]."}}, "required": ["value"], "additionalProperties": False}}},
-            {"type": "function", "function": {"name": "set_rudder_cmd", "description": "Set rudder command in range [-1.0, 1.0]. Positive values yaw right, negative yaw left.", "parameters": {"type": "object", "properties": {"value": {"type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Rudder command in [-1,1]."}}, "required": ["value"], "additionalProperties": False}}},
-            {"type": "function", "function": {"name": "set_speedbrake", "description": "Set speedbrake ratio in range [-0.5, 1.5].", "parameters": {"type": "object", "properties": {"value": {"type": "number", "minimum": -0.5, "maximum": 1.5, "description": "Speedbrake ratio in [-0.5,1.5]."}}, "required": ["value"], "additionalProperties": False}}},
-            {"type": "function", "function": {"name": "set_target_pitch_deg", "description": "Closed-loop adjust to target pitch angle (degrees). Use this when user asks for angle target, not stick input.", "parameters": {"type": "object", "properties": {"value": {"type": "number", "minimum": -15.0, "maximum": 20.0, "description": "Target pitch angle in degrees."}, "timeout_s": {"type": "number", "minimum": 1.0, "maximum": 12.0, "description": "Control timeout in seconds."}}, "required": ["value"], "additionalProperties": False}}},
-            {"type": "function", "function": {"name": "turn_to_heading", "description": "Closed-loop turn to target true heading (degrees). Use this when user asks turn to west/east or heading number.", "parameters": {"type": "object", "properties": {"heading_deg": {"type": "number", "minimum": 0.0, "maximum": 360.0, "description": "Target true heading in degrees."}, "timeout_s": {"type": "number", "minimum": 3.0, "maximum": 30.0, "description": "Turn timeout in seconds."}}, "required": ["heading_deg"], "additionalProperties": False}}},
-            {"type": "function", "function": {"name": "set_flaps", "description": "Set flaps ratio in range [0.0, 1.0].", "parameters": {"type": "object", "properties": {"value": {"type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Flaps ratio in [0,1]."}}, "required": ["value"], "additionalProperties": False}}},
-            {"type": "function", "function": {"name": "set_gear", "description": "Set landing gear state.", "parameters": {"type": "object", "properties": {"down": {"type": "boolean", "description": "true to extend gear, false to retract gear."}}, "required": ["down"], "additionalProperties": False}}},
-            {"type": "function", "function": {"name": "release_brakes", "description": "Release parking and wheel brakes.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
-        ]
+    def tool_schemas(
+        include_legacy: bool | None = None,
+        control_backend: str | ControlBackend | None = None,
+        reactive_tuning: ReactivePolicyTuning | None = None,
+    ) -> list[dict[str, Any]]:
+        del include_legacy
+        backend = ControlBackend.from_value(control_backend)
+        state_tool = {"type": "function", "function": {"name": "get_flight_state", "description": "Read current aircraft state, inferred phase/risks, authorized task, active control artifact, and control authority.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}}
+        vector_schema = {
+            "type": "array",
+            "description": (
+                "Exactly eight quantized integers in fixed order: pitch [-100,100], roll [-100,100], "
+                "rudder [-100,100], throttle [-100,100], speedbrake [-50,150], flaps [0,100], "
+                "gear {0,1}, parkbrake {0,1}. Pitch, roll, and rudder are sustained control inputs, "
+                "not target angles or rates."
+            ),
+            "items": {"type": "integer", "minimum": -100, "maximum": 150},
+            "minItems": 8,
+            "maxItems": 8,
+        }
+        sequence_tool = {
+            "type": "function",
+            "function": {
+                "name": "execute_control_sequence_plan",
+                "description": "Submit one deterministic 10 Hz multi-channel control sequence. Normal plans contain exactly 50 ticks (5 seconds). Values are integer hundredths except binary gear and parkbrake.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "schema_version": {"type": "integer", "enum": [1]},
+                        "tick_hz": {"type": "integer", "enum": [10]},
+                        "duration_ticks": {"type": "integer", "minimum": 10, "maximum": 50},
+                        "continue_after": {"type": "boolean"},
+                        "segments": {
+                            "type": "array",
+                            "minItems": 1,
+                            "items": {
+                                "oneOf": [
+                                    {
+                                        "type": "object",
+                                        "properties": {"kind": {"type": "string", "enum": ["hold"]}, "ticks": {"type": "integer", "minimum": 1, "maximum": 50}, "u": vector_schema},
+                                        "required": ["kind", "ticks", "u"],
+                                        "additionalProperties": False,
+                                    },
+                                    {
+                                        "type": "object",
+                                        "properties": {"kind": {"type": "string", "enum": ["ramp"]}, "ticks": {"type": "integer", "minimum": 2, "maximum": 50}, "from": vector_schema, "to": vector_schema},
+                                        "required": ["kind", "ticks", "from", "to"],
+                                        "additionalProperties": False,
+                                    },
+                                    {
+                                        "type": "object",
+                                        "properties": {"kind": {"type": "string", "enum": ["samples"]}, "values": {"type": "array", "minItems": 1, "maxItems": 50, "items": vector_schema}},
+                                        "required": ["kind", "values"],
+                                        "additionalProperties": False,
+                                    },
+                                ]
+                            },
+                        },
+                    },
+                    "required": ["schema_version", "tick_hz", "duration_ticks", "continue_after", "segments"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+        control_tool = {
+            ControlBackend.SEQUENCE: sequence_tool,
+            ControlBackend.TIMED_CODE: timed_control_tool_schema(),
+            ControlBackend.REACTIVE_POLICY: flight_policy_tool_schema(reactive_tuning),
+            ControlBackend.JEV_CONTROL: jev_goal_tool_schema(),
+        }[backend]
+        return [state_tool, control_tool]
 
     def execute(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         try:
             if name == "get_flight_state":
                 return self._get_flight_state()
+            if name == "execute_control_sequence_plan":
+                return self.submit_control_sequence(arguments)
+            if name == "execute_timed_control_program":
+                return self.submit_timed_control_program(arguments)
+            if name == "execute_flight_policy":
+                return self.submit_flight_policy(arguments)
+            if name == "execute_jev_goal":
+                return self.submit_jev_goal(arguments)
+            if not self.legacy_control_enabled:
+                return {
+                    "ok": False,
+                    "error": "legacy_control_disabled",
+                    "violations": ["legacy_control_disabled"],
+                }
             if name == "set_throttle":
                 return self._exec_write_action(ActionPlan(requested_by="llm_tool", mode=ControlMode.ASSISTED, actions=[Action(type=ActionType.SET_THROTTLE, value=float(arguments.get("value")), reason="llm_tool_call")]))
             if name == "set_roll_cmd":
@@ -239,9 +694,18 @@ class AgentToolBridge:
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
     def execute_plan(self, plan: ActionPlan) -> dict[str, Any]:
+        if not self.legacy_control_enabled:
+            return {
+                "ok": False,
+                "error": "legacy_control_disabled",
+                "violations": ["legacy_control_disabled"],
+                "executed": [],
+            }
         return self._exec_write_action(plan)
 
     def execute_async(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if not self.legacy_control_enabled:
+            return self.execute(name, arguments)
         if name not in {"set_target_pitch_deg", "turn_to_heading"}:
             return self.execute(name, arguments)
 
@@ -261,33 +725,78 @@ class AgentToolBridge:
         latest = self.monitor.get_latest()
         if latest is None:
             return {"ok": False, "error": self.monitor.get_last_error() or "no_samples", "state": None}
-        situation = self.situation_engine.infer(latest, self.monitor.get_window(10.0), self.monitor.get_window(30.0))
+        win10 = self._semantic_window(10.0)
+        win30 = self._semantic_window(30.0)
+        situation = self.situation_engine.infer(latest, win10, win30)
         state = {
-            "latest": asdict(latest),
+            "latest": compact_snapshot(latest),
+            "navigation": build_navigation_context(latest),
+            "summary": self.state_summary.read(),
             "phase": situation.phase,
             "confidence": situation.confidence,
             "evidence": situation.evidence,
             "risks": situation.risks,
+            "control": self.control_status(),
+            "aircraft_profile": self.aircraft_profile.to_dict(),
         }
         if self.workflow_engine is not None:
             state["workflow"] = self.workflow_engine.infer_report(situation, latest).to_prompt_dict()
-        return {"ok": True, "error": self.monitor.get_last_error(), "state": state}
+        return {"ok": True, "error": self.monitor.get_last_error(), "state": self.planning_context(state)}
+
+    def _semantic_window(self, seconds: float) -> list[Any]:
+        sampled = getattr(self.monitor, "get_window_sampled", None)
+        if callable(sampled):
+            return sampled(seconds, max_hz=2.0)
+        return self.monitor.get_window(seconds)
 
     def _exec_write_action(self, plan: ActionPlan) -> dict[str, Any]:
+        direct_sequence_write = plan.requested_by in {
+            "control_sequence_runtime",
+            "control_sequence_handoff",
+            "flight_policy_runtime",
+            "flight_policy_handoff",
+            "c172_autopilot_assist",
+        }
+        log_action = not direct_sequence_write
         latest = self.monitor.get_latest()
-        if latest is None:
+        if latest is None and not direct_sequence_write:
             result = {"ok": False, "error": "no_latest_snapshot_for_guard", "executed": []}
-            _log_agent_action(plan, latest, None, None, None, result)
+            if log_action:
+                _log_agent_action(plan, latest, None, None, None, result)
             return result
-        situation = self.situation_engine.infer(latest, self.monitor.get_window(10.0), self.monitor.get_window(30.0))
-        workflow_block = self._check_workflow_plan(plan, latest, situation)
-        if workflow_block is not None:
-            _log_agent_action(plan, latest, situation, None, None, workflow_block)
-            return workflow_block
-        guard_result = self.guard.check(plan, latest, situation)
-        exec_result = self.executor.execute(plan, guard_result)
-        result = {"ok": exec_result.success, "guard_allowed": guard_result.allowed, "guard_violations": guard_result.violations, "executed": exec_result.executed, "error": exec_result.error}
-        _log_agent_action(plan, latest, situation, guard_result, exec_result, result)
+        situation = None
+        if direct_sequence_write:
+            guard_result = None
+        else:
+            situation = self.situation_engine.infer(latest, self._semantic_window(10.0), self._semantic_window(30.0))
+            workflow_block = self._check_workflow_plan(plan, latest, situation)
+            if workflow_block is not None:
+                if log_action:
+                    _log_agent_action(plan, latest, situation, None, None, workflow_block)
+                return workflow_block
+            guard_result = self.guard.check(plan, latest, situation)
+        # 打印实际发出的命令（便于调试）
+        cmd_str = ", ".join(f"{a.type.value}={a.value:+.3f}" for a in plan.actions)
+        guard_str = "DIRECT" if direct_sequence_write else ("OK" if guard_result.allowed else f"BLOCKED({guard_result.violations})")
+        if (os.getenv("COPILOT_LOG_CONTROL_FRAMES") or "").strip().lower() in {"1", "true", "yes", "on"}:
+            state_str = "" if latest is None else (
+                f" (pitch={latest.pitch_deg:+.1f}° roll={latest.roll_deg:+.1f}° "
+                f"ias={latest.airspeed_kts:.0f}kt alt={latest.altitude_ft:.0f}ft)"
+            )
+            print(f"  [CTRL] {cmd_str}  path={guard_str}{state_str}", flush=True)
+        exec_result = (
+            self.executor.execute_direct(plan)
+            if direct_sequence_write
+            else self.executor.execute(plan, guard_result)
+        )
+        result = {"ok": exec_result.success, "executed": exec_result.executed, "error": exec_result.error}
+        if direct_sequence_write:
+            result["write_path"] = "direct_control_sequence"
+        else:
+            result["guard_allowed"] = guard_result.allowed
+            result["guard_violations"] = guard_result.violations
+        if log_action:
+            _log_agent_action(plan, latest, situation, guard_result, exec_result, result)
         return result
 
     @staticmethod
@@ -335,11 +844,17 @@ class AgentToolBridge:
                 cmd_sign *= -1.0
                 sign_flipped = True
             pitch_cmd = self._clamp(err * 0.08 * cmd_sign, -0.45, 0.45)
+            # 闭环横滚阻尼：读当前 roll → 反方向打杆 → 主动压回 0（防止俯仰控制时横滚发散）
+            roll_err = 0.0 - float(latest.roll_deg)
+            roll_cmd = self._clamp(roll_err * 0.02, -0.3, 0.3)
             last_exec = self._exec_write_action(
                 ActionPlan(
                     requested_by="llm_tool_closed_loop",
                     mode=ControlMode.ASSISTED,
-                    actions=[Action(type=ActionType.SET_PITCH_CMD, value=pitch_cmd, reason="set_target_pitch_deg")],
+                    actions=[
+                        Action(type=ActionType.SET_PITCH_CMD, value=pitch_cmd, reason="set_target_pitch_deg"),
+                        Action(type=ActionType.SET_ROLL_CMD, value=roll_cmd, reason="set_target_pitch_deg_roll_damp"),
+                    ],
                 )
             )
             if not last_exec.get("ok"):
@@ -360,7 +875,11 @@ class AgentToolBridge:
             ActionPlan(
                 requested_by="llm_tool_closed_loop",
                 mode=ControlMode.ASSISTED,
-                actions=[Action(type=ActionType.SET_PITCH_CMD, value=0.0, reason="set_target_pitch_deg_hold")],
+                actions=[
+                    Action(type=ActionType.SET_PITCH_CMD, value=0.0, reason="set_target_pitch_deg_hold"),
+                    Action(type=ActionType.SET_ROLL_CMD, value=0.0, reason="set_target_pitch_deg_hold_level"),
+                    Action(type=ActionType.SET_RUDDER_CMD, value=0.0, reason="set_target_pitch_deg_hold_rudder"),
+                ],
             )
         )
         final = self.monitor.get_latest()
@@ -510,7 +1029,19 @@ class FastCommandRouter:
 
     THROTTLE_KEYWORDS = ("throttle", "油门", "推力", "动力")
     ROLL_KEYWORDS = ("roll", "bank", "横滚", "转弯", "转向", "转右", "转左", "左右滚转")
-    PITCH_KEYWORDS = ("pitch", "俯仰", "抬头", "低头")
+    PITCH_KEYWORDS = (
+        "pitch",
+        "俯仰",
+        "仰角",
+        "俯角",
+        "抬头",
+        "低头",
+        "机头",
+        "压平",
+        "拉平",
+        "放平",
+        "压低",
+    )
     RUDDER_KEYWORDS = ("rudder", "方向舵", "脚舵", "偏航", "转向", "yaw")
     SPEEDBRAKE_KEYWORDS = ("speedbrake", "spoiler", "减速板", "扰流板", "减速", "刹车板")
     FLAPS_KEYWORDS = ("flaps", "襟翼")
@@ -566,6 +1097,13 @@ class FastCommandRouter:
             return 0.0
         if any(k in text for k in ("full", "最大", "全油门", "加满", "maximum", "max")):
             return 1.0
+        for keyword in self.THROTTLE_KEYWORDS:
+            index = text.find(keyword)
+            if index < 0:
+                continue
+            match = re.search(r"(-?\d+(?:\.\d+)?)\s*(kt|kts|knot|knots|节)", text[index : index + 64])
+            if match and "%" not in text[index : index + match.start()]:
+                return None
         return self._extract_number_near_keywords(text, self.THROTTLE_KEYWORDS)
 
     def _parse_roll(self, text: str) -> float | None:
@@ -580,10 +1118,6 @@ class FastCommandRouter:
     def _parse_pitch(self, text: str) -> float | None:
         if not self._contains_any(text, self.PITCH_KEYWORDS):
             return None
-        if any(k in text for k in ("抬头", "上仰", "pitch up")):
-            return 0.25
-        if any(k in text for k in ("低头", "下俯", "pitch down")):
-            return -0.25
         value = self._extract_number_near_keywords(text, self.PITCH_KEYWORDS)
         return None if value is None else max(min(value, 0.5), -0.5)
 
@@ -743,7 +1277,99 @@ class FastCommandRouter:
             )
         return f"{name} executed." if lang == "en" else f"{name} 已执行。"
 
-    def _format_state_summary(self, result: dict[str, Any], *, lang: str = "zh") -> tuple[str, str]:
+    def _format_requested_state_summary(
+        self,
+        result: dict[str, Any],
+        query_text: str,
+        *,
+        lang: str,
+        requested_fields: tuple[str, ...] = (),
+    ) -> tuple[str, str] | None:
+        state = result.get("state") or {}
+        latest = state.get("latest") or {}
+        navigation = state.get("navigation")
+        if not isinstance(navigation, dict):
+            navigation = build_navigation_context(latest)
+        navigation_reply = format_navigation_query(
+            navigation,
+            requested_fields,
+            lang=lang,
+        )
+        if navigation_reply is not None:
+            return navigation_reply, navigation_reply[:120]
+        metric_specs = (
+            ("altitude_ft", ("高度", "海拔", "altitude", "height"), "高度", "altitude", "英尺", "feet", "number"),
+            ("airspeed_kts", ("空速", "airspeed"), "空速", "airspeed", "节", "knots", "number"),
+            ("ground_speed_kts", ("地速", "ground speed"), "地速", "ground speed", "节", "knots", "number"),
+            (
+                "vertical_speed_fpm",
+                ("升降率", "垂直速度", "vertical speed"),
+                "升降率",
+                "vertical speed",
+                "英尺每分钟",
+                "feet per minute",
+                "number",
+            ),
+            ("heading_true_deg", ("航向", "heading"), "航向", "heading", "度", "degrees", "number"),
+            ("pitch_deg", ("俯仰", "仰角", "pitch"), "俯仰角", "pitch", "度", "degrees", "number"),
+            ("roll_deg", ("横滚", "坡度", "roll", "bank"), "横滚角", "bank angle", "度", "degrees", "number"),
+            ("throttle_cmd", ("油门位置", "油门状态", "throttle position", "throttle setting"), "油门", "throttle", "%", "%", "ratio"),
+            ("flaps_ratio", ("襟翼位置", "襟翼状态", "flap position", "flaps position"), "襟翼", "flaps", "%", "%", "ratio"),
+            ("gear_ratio", ("起落架状态", "gear status", "gear position"), "起落架", "landing gear", "", "", "gear"),
+        )
+        requested = set(requested_fields)
+        selected = [
+            spec
+            for spec in metric_specs
+            if spec[0] in requested or any(keyword in query_text for keyword in spec[1])
+        ]
+        if not selected:
+            return None
+        parts: list[str] = []
+        for state_field, _keywords, zh_label, en_label, zh_unit, en_unit, value_kind in selected:
+            value = latest.get(state_field)
+            if not isinstance(value, (int, float)):
+                continue
+            if value_kind == "gear":
+                if float(value) >= 0.95:
+                    rendered = "down" if lang == "en" else "放下"
+                elif float(value) <= 0.05:
+                    rendered = "up" if lang == "en" else "收起"
+                else:
+                    rendered = "in transit" if lang == "en" else "收放中"
+                parts.append(f"{en_label} {rendered}" if lang == "en" else f"{zh_label}{rendered}")
+                continue
+            display_value = float(value) * 100.0 if value_kind == "ratio" else float(value)
+            rounded = self._fmt_number(display_value, decimals=0)
+            if lang == "en":
+                parts.append(f"{en_label} about {rounded} {en_unit}")
+            else:
+                parts.append(f"{zh_label}约{rounded}{zh_unit}")
+        if not parts:
+            return None
+        reply = (
+            "Current " + ", ".join(parts) + "."
+            if lang == "en"
+            else "当前" + "，".join(parts) + "。"
+        )
+        return reply, reply[:120]
+
+    def _format_state_summary(
+        self,
+        result: dict[str, Any],
+        *,
+        lang: str = "zh",
+        query_text: str = "",
+        requested_fields: tuple[str, ...] = (),
+    ) -> tuple[str, str]:
+        requested = self._format_requested_state_summary(
+            result,
+            query_text,
+            lang=lang,
+            requested_fields=requested_fields,
+        )
+        if requested is not None:
+            return requested
         state = result.get("state") or {}
         latest = state.get("latest") or {}
         risks = state.get("risks") or []
@@ -838,17 +1464,44 @@ class FastCommandRouter:
         }
         return mapping.get(key, f"已转慢路径处理：{reason}")
 
-    def route(self, prompt: str, *, lang: str = "zh") -> FastPathDecision | None:
+    def route(
+        self,
+        prompt: str,
+        *,
+        lang: str = "zh",
+        analysis: UtteranceAnalysis | None = None,
+    ) -> FastPathDecision | None:
         text = self._normalize(prompt)
         if not text:
             return None
+        current_task = self.tools.control_runtime.current_task()
+        analysis = analysis or analyze_utterance(
+            prompt,
+            has_active_task=current_task is not None,
+            additional_state_query_terms=self.policy.state_query_keywords,
+        )
+        if analysis.is_explanatory_only:
+            return None
+
+        cancel_result = self.tools.handle_control_cancel_command(prompt, analysis=analysis)
+        if cancel_result is not None:
+            reply = "Co-pilot control stopped." if lang == "en" else "已停止副驾驶控制。"
+            return FastPathDecision(
+                handled=True,
+                kind="control_cancel",
+                immediate_reply=reply,
+                overlay=reply,
+                run_slow=False,
+                tool_result=cancel_result,
+                ui_summary=reply,
+            )
 
         target_ops: list[tuple[str, dict[str, Any]]] = []
-        target_pitch = self._parse_target_pitch_deg(text)
+        target_pitch = self._parse_target_pitch_deg(text) if analysis.requests_control else None
         if target_pitch is not None and self._action_mode("set_target_pitch_deg") == "direct":
             target_ops.append(("set_target_pitch_deg", {"value": target_pitch}))
-        target_heading = self._parse_target_heading_deg(text)
-        relative_heading_delta = self._parse_relative_heading_delta_deg(text)
+        target_heading = self._parse_target_heading_deg(text) if analysis.requests_control else None
+        relative_heading_delta = self._parse_relative_heading_delta_deg(text) if analysis.requests_control else None
         if target_heading is None and relative_heading_delta is not None:
             target_heading = self._target_heading_from_relative_delta(relative_heading_delta)
         if target_heading is not None and self._action_mode("turn_to_heading") == "direct":
@@ -857,6 +1510,21 @@ class FastCommandRouter:
                 heading_args["relative_delta_deg"] = relative_heading_delta
             target_ops.append(("turn_to_heading", heading_args))
         if target_ops:
+            if not self.tools.legacy_control_enabled:
+                summary = (
+                    "Control request accepted for sequence planning."
+                    if lang == "en"
+                    else "已接收控制请求，正在生成协同机动计划。"
+                )
+                return FastPathDecision(
+                    handled=True,
+                    kind="control_sequence_defer",
+                    immediate_reply=summary,
+                    overlay=summary[:120],
+                    run_slow=True,
+                    tool_result={"deferred_to": self.tools.control_tool_name},
+                    ui_summary=summary,
+                )
             gate_ok, gate_reason, gate_ctx = self._check_fast_gate_for_targets(target_pitch=target_pitch, target_heading=target_heading)
             if not gate_ok:
                 summary = self._gate_reason_text(gate_reason, lang=lang)
@@ -881,7 +1549,7 @@ class FastCommandRouter:
             kind = "fast_target_control" if all_ok else "fast_target_control_partial"
             return FastPathDecision(True, kind, reply, overlay, False, {"results": results}, reply)
 
-        if self._contains_any(text, tuple(self.policy.state_query_keywords)) and not any(v is not None for v in (self._parse_throttle(text), self._parse_flaps(text), self._parse_gear(text))):
+        if analysis.is_pure_state_query:
             result = self.tools.execute("get_flight_state", {})
             if not result.get("ok"):
                 error = result.get("error", "unknown_error")
@@ -892,10 +1560,16 @@ class FastCommandRouter:
                     reply = f"当前状态读取失败：{error}。"
                     overlay = "状态读取失败"
                 return FastPathDecision(True, "state_query_failed", reply, overlay, False, result, reply)
-            reply, overlay = self._format_state_summary(result, lang=lang)
+            reply, overlay = self._format_state_summary(
+                result,
+                lang=lang,
+                query_text=text,
+                requested_fields=analysis.state_fields,
+            )
             return FastPathDecision(True, "state_query", reply, overlay, False, result, reply)
 
         actions: list[Action] = []
+        deferred_control_detected = False
         parsers = [
             ("set_throttle", ActionType.SET_THROTTLE, self._parse_throttle(text)),
             ("set_roll_cmd", ActionType.SET_ROLL_CMD, self._parse_roll(text)),
@@ -905,15 +1579,53 @@ class FastCommandRouter:
             ("set_flaps", ActionType.SET_FLAPS, self._parse_flaps(text)),
         ]
         for key, a_type, value in parsers:
-            if value is not None and self._action_mode(key) == "direct":
+            if value is None:
+                continue
+            if self._action_mode(key) == "direct":
                 actions.append(Action(type=a_type, value=value, reason="fast_rule"))
+            else:
+                deferred_control_detected = True
         gear = self._parse_gear(text)
-        if gear is not None and self._action_mode("set_gear") == "direct":
-            actions.append(Action(type=ActionType.SET_GEAR, value=1 if gear else 0, reason="fast_rule"))
+        if gear is not None:
+            if self._action_mode("set_gear") == "direct":
+                actions.append(Action(type=ActionType.SET_GEAR, value=1 if gear else 0, reason="fast_rule"))
+            else:
+                deferred_control_detected = True
         if self._parse_release_brakes(text) and self._action_mode("release_brakes") == "direct":
             actions.append(Action(type=ActionType.RELEASE_BRAKES, value=0, reason="fast_rule"))
         if not actions:
+            if deferred_control_detected or analysis.requests_control:
+                summary = (
+                    "Roger. Generating the continuous control plan now."
+                    if lang == "en"
+                    else "收到，正在生成连续控制计划。"
+                )
+                return FastPathDecision(
+                    handled=True,
+                    kind="control_sequence_defer",
+                    immediate_reply=summary,
+                    overlay=summary[:120],
+                    run_slow=True,
+                    tool_result={"deferred_to": self.tools.control_tool_name},
+                    ui_summary=summary,
+                )
             return None
+
+        if not self.tools.legacy_control_enabled:
+            summary = (
+                "Roger. Generating the continuous control plan now."
+                if lang == "en"
+                else "收到，正在生成连续控制计划。"
+            )
+            return FastPathDecision(
+                handled=True,
+                kind="control_sequence_defer",
+                immediate_reply=summary,
+                overlay=summary[:120],
+                run_slow=True,
+                tool_result={"deferred_to": self.tools.control_tool_name},
+                ui_summary=summary,
+            )
 
         result = self.tools.execute_plan(ActionPlan(requested_by="fast_rule", mode=ControlMode.ASSISTED, actions=actions))
         if not result.get("ok"):
@@ -950,4 +1662,3 @@ class FastCommandRouter:
                 action_texts.append("Brakes released" if lang == "en" else "刹车已释放")
         reply = ("Executed: " if lang == "en" else "已执行：") + "; ".join(action_texts) + ("." if lang == "en" else "。")
         return FastPathDecision(True, "fast_control", reply, "; ".join(action_texts)[:120], True, result, reply)
-        return FastPathDecision(True, "fast_control", reply, "；".join(action_texts)[:120], True, result, reply)

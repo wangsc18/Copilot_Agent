@@ -48,6 +48,12 @@ class TestActionExecutorMapping(unittest.TestCase):
             self.assertEqual(ex.pitch_cmd_sign, -1.0)
             self.assertEqual(ex.rudder_cmd_sign, 1.0)
 
+    def test_park_brake_uses_xplane_11_dataref(self):
+        ex = ActionExecutor()
+        client = _FakeClient(ctrl_calls=[], dref_calls=[])
+        ex._apply_action(client, Action(type=ActionType.SET_PARK_BRAKE, value=0, reason="t"))
+        self.assertEqual(client.dref_calls, [(["sim/flightmodel/controls/parkbrake"], [0.0])])
+
     def test_execute_blocked_by_guard(self):
         ex = ActionExecutor()
         plan = ActionPlan(
@@ -58,6 +64,31 @@ class TestActionExecutorMapping(unittest.TestCase):
         out = ex.execute(plan, GuardResult(allowed=False, violations=["blocked"]))
         self.assertFalse(out.success)
         self.assertIn("guard_blocked", out.error or "")
+
+    def test_execute_direct_writes_multichannel_plan_without_guard(self):
+        ex = ActionExecutor()
+        client = _FakeClient(ctrl_calls=[], dref_calls=[])
+        ex._client = client
+        plan = ActionPlan(
+            requested_by="control_sequence_runtime",
+            mode=ControlMode.SUPERVISED_AUTO,
+            actions=[
+                Action(ActionType.SET_PITCH_CMD, 0.1, "sequence"),
+                Action(ActionType.SET_ROLL_CMD, -0.2, "sequence"),
+                Action(ActionType.SET_RUDDER_CMD, 0.3, "sequence"),
+                Action(ActionType.SET_THROTTLE, 1.0, "sequence"),
+                Action(ActionType.SET_SPEEDBRAKE, 0.0, "sequence"),
+                Action(ActionType.SET_FLAPS, 0.0, "sequence"),
+                Action(ActionType.SET_GEAR, 1, "sequence"),
+                Action(ActionType.SET_PARK_BRAKE, 0, "sequence"),
+            ],
+        )
+
+        out = ex.execute_direct(plan)
+
+        self.assertTrue(out.success)
+        self.assertEqual(client.ctrl_calls, [[0.1, -0.2, 0.3, 1.0, 1, 0.0, 0.0]])
+        self.assertEqual(client.dref_calls, [(["sim/flightmodel/controls/parkbrake"], [0.0])])
 
 
 if __name__ == "__main__":

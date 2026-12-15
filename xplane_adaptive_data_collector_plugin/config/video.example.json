@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "enabled": true,
+  "required_in_formal": false,
+  "backend": "xplane_avi",
+  "ffmpeg_relative_path": "tools/ffmpeg.exe",
+  "capture_target": "xplane_window",
+  "encoder": "libx264",
+  "frame_rate_hz": 10,
+  "max_width_px": 960,
+  "bitrate_kbps": 800,
+  "stop_timeout_ms": 10000,
+  "startup_probe_ms": 100,
+  "minimum_free_space_mb": 2048,
+  "draw_mouse": false
+}

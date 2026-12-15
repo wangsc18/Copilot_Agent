@@ -1,0 +1,56 @@
+{
+  "case_version": 1,
+  "status": "candidate",
+  "description": "C172, engine running, aligned runway. Bind heading to the loaded runway before running. Altitude is MSL.",
+  "initial_conditions": [{"field": "on_ground_any", "op": "eq", "value": 1}],
+  "duration_s": 300,
+  "acceptance": {
+    "terminal_stage": "climb_hold",
+    "window_s": 15,
+    "minimum_fraction": 0.9,
+    "targets": [
+      {"field": "altitude_ft", "value": 1500, "tolerance": 100},
+      {"field": "airspeed_kts", "value": 75, "tolerance": 10},
+      {"field": "roll_deg", "value": 0, "tolerance": 5}
+    ]
+  },
+  "policy": {
+    "schema_version": 3,
+    "objective": "Take off, climb to 1500 ft MSL and maintain, tracking runway heading.",
+    "update": "replace",
+    "initial_stage": "roll",
+    "review_after_s": 60,
+    "stages": [
+      {
+        "id": "roll", "intent": "Accelerate on runway, maintain directional control.",
+        "skills": [
+          {"skill": "ground_track", "params": {"heading_deg": 85}},
+          {"skill": "throttle_hold", "params": {"ratio": 1}},
+          {"skill": "parking_brake", "params": {"enabled": 0}}
+        ],
+        "transitions": [{"to": "rotation", "all": [{"field": "airspeed_kts", "op": "ge", "value": 55}]}]
+      },
+      {
+        "id": "rotation", "intent": "Rotate gently, retain runway heading and full power.",
+        "skills": [
+          {"skill": "ground_track", "params": {"heading_deg": 85}},
+          {"skill": "pitch_transition", "params": {"pitch_deg": 7}},
+          {"skill": "throttle_hold", "params": {"ratio": 1}}
+        ],
+        "transitions": [{"to": "climb_hold", "all": [
+          {"field": "on_ground_any", "op": "eq", "value": 0},
+          {"field": "radio_altitude_ft", "op": "ge", "value": 100}
+        ]}]
+      },
+      {
+        "id": "climb_hold", "intent": "Capture selected altitude and keep holding heading, altitude and IAS.",
+        "skills": [
+          {"skill": "heading_hold", "params": {"heading_deg": 85}},
+          {"skill": "altitude_capture", "params": {"altitude_ft": 1500, "max_vs_fpm": 500}},
+          {"skill": "airspeed_hold", "params": {"airspeed_kts": 75, "via": "throttle"}}
+        ],
+        "transitions": []
+      }
+    ]
+  }
+}

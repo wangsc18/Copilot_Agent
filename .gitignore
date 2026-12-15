@@ -33,6 +33,7 @@ Desktop.ini
 
 # Local reference / temporary files
 .xpc_ref/
+.tmp/
 
 # Data collection outputs (generated training data, not source)
 data_collection/sessions/
