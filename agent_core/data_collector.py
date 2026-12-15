@@ -9,7 +9,7 @@
   SESSION_AIRCRAFT / SESSION_AIRPORT / SESSION_SCENARIO  会话上下文
 
 运行时采集（gated，未启用时 get_collector() 返回 None，调用方零开销）：
-  states.jsonl        2Hz 飞行快照 + 操纵面        （FlightStateMonitor._run_loop 钩子）
+  states.jsonl        可配置（默认 10Hz）的飞行快照 + 操纵面（FlightStateMonitor._run_loop 钩子）
   agent_actions.jsonl agent 工具调用 + Guard/执行结果（AgentToolBridge._exec_write_action 钩子）
   dialogue.jsonl      对话 + ASR 转录               （ExternalAgentChatApp 钩子）
   manifest.json       会话上下文
@@ -53,6 +53,7 @@ class DataCollector:
         self._states_path = self.session_dir / "states.jsonl"
         self._actions_path = self.session_dir / "agent_actions.jsonl"
         self._dialogue_path = self.session_dir / "dialogue.jsonl"
+        self._control_sequences_path = self.session_dir / "control_sequence_events.jsonl"
         self._lock = threading.Lock()
         self._closed = False
         self._write_manifest(context or {})
@@ -61,7 +62,8 @@ class DataCollector:
         manifest = {
             "session_id": self.session_id,
             "created_at_s": time.time(),
-            "schema_version": 1,
+            "schema_version": 3,
+            "aircraft_profile_id": os.getenv("COPILOT_AIRCRAFT_PROFILE", "xp11-default-c172sp-v1"),
             "context": context,
         }
         (self.session_dir / "manifest.json").write_text(
@@ -85,7 +87,7 @@ class DataCollector:
                 f.write(line + "\n")
 
     def log_state(self, snapshot: Any, controls: dict[str, float] | None) -> None:
-        """2Hz 飞行快照 + 操纵面。controls 为 getCTRL() 的 7 通道。"""
+        """按监控器配置频率记录飞行快照与操纵面；默认 10Hz。"""
         if self._closed:
             return
         self._append(
@@ -150,6 +152,15 @@ class DataCollector:
                 "source": source,
                 "is_final": is_final,
             },
+        )
+
+    def log_control_sequence_event(self, event: Any) -> None:
+        """Log control-sequence lifecycle events without duplicating 10 Hz control frames."""
+        if self._closed:
+            return
+        self._append(
+            self._control_sequences_path,
+            {"t_ms": self._now_ms(), "event": self._serialize(event)},
         )
 
     def close(self) -> None:

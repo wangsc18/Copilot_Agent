@@ -1,0 +1,204 @@
+{
+  "channel_candidate_schema_version": 1,
+  "candidate_id": "xp11-rep-c172sp-g1000-v0.1",
+  "display_name": "X-Plane 11 REP C172SP G1000 channel candidate v0.1",
+  "status": "evidence_only",
+  "runtime_loadable": false,
+  "auto_approval_allowed": false,
+  "aircraft": {
+    "xplane_major": 11,
+    "acf_filename": "Cessna_172SP_G1000.acf",
+    "acf_relative_path": "Aircraft/Laminar Research/REP C-172S/Cessna_172SP_G1000.acf",
+    "icao": "C172",
+    "observed_fingerprint": "833BC7F25E14B23216B101A39565984229196E7BC1C68E378C1351D0DC8CA69A"
+  },
+  "training_subject": {
+    "id": "normal_takeoff",
+    "label": "Normal Takeoff"
+  },
+  "source_evidence": {
+    "session_ids": [
+      "20260908-155123-374"
+    ],
+    "limitations": [
+      "The source is a 5680.025 second survey session, not an event-scoped formal demonstration.",
+      "No instructor event boundaries or scores were recorded.",
+      "Activity counts prove observability, not causal usefulness for normal takeoff.",
+      "The source session used a 93-state manifest and therefore has no observations for the seven newly appended survey states."
+    ]
+  },
+  "sampling_candidate": {
+    "control_capture_hz": 20,
+    "core_state_capture_hz": 20,
+    "policy_grid_hz": 10,
+    "note": "Capture closed-loop state on the control grid, then causally resample for policy training."
+  },
+  "controls": {
+    "model_supervision": [
+      {
+        "name": "pitch_input",
+        "canonical_name": "set_pitch_cmd",
+        "observed_min": -1.0,
+        "observed_max": 1.0,
+        "meaningful_changes": 7352,
+        "semantics": "Primary longitudinal pilot input"
+      },
+      {
+        "name": "roll_input",
+        "canonical_name": "set_roll_cmd",
+        "observed_min": -0.6118162870407104,
+        "observed_max": 0.881778359413147,
+        "meaningful_changes": 15723,
+        "semantics": "Primary lateral pilot input"
+      },
+      {
+        "name": "rudder_input",
+        "canonical_name": "set_rudder_cmd",
+        "observed_min": -1.0,
+        "observed_max": 0.640926718711853,
+        "meaningful_changes": 7625,
+        "semantics": "Runway-centerline and coordinated-yaw input"
+      },
+      {
+        "name": "throttle_1",
+        "canonical_name": "set_throttle",
+        "observed_min": 0.0,
+        "observed_max": 1.0,
+        "meaningful_changes": 1745,
+        "semantics": "Single-engine power command"
+      },
+      {
+        "name": "flap_handle",
+        "canonical_name": "set_flaps",
+        "observed_min": 0.0,
+        "observed_max": 1.0,
+        "meaningful_changes": 6,
+        "semantics": "Sparse but safety-relevant configuration action"
+      },
+      {
+        "name": "parking_brake",
+        "canonical_name": "parkbrake",
+        "observed_min": 0.0,
+        "observed_max": 1.0,
+        "meaningful_changes": 1,
+        "semantics": "Phase-boundary action when the scenario starts brakes-on"
+      }
+    ],
+    "collect_pending_validation": [
+      {
+        "names": ["left_toe_brake", "right_toe_brake"],
+        "evidence": "1498 and 1523 meaningful changes; 8808 and 8363 samples exceeded 1.0",
+        "gate": "Calibrate hardware and define taxi or rejected-takeoff scope before adding runtime actions"
+      },
+      {
+        "names": ["pitch_trim"],
+        "evidence": "Observed -0.2051166892 to 1.0 and exactly matched elevator_trim_ratio on aligned state frames",
+        "gate": "Validate noise, operating range, and a supported runtime trim action"
+      },
+      {
+        "names": ["mixture_1"],
+        "evidence": "Constant at 1.0",
+        "gate": "Keep as a procedural configuration until demonstrations contain mixture changes"
+      },
+      {
+        "names": ["pitch_trim_up_cmd", "pitch_trim_down_cmd"],
+        "evidence": "10 and 32 meaningful transitions with more than 99.98 percent idle samples",
+        "gate": "Treat as sparse events unless a command-based trim policy is introduced"
+      }
+    ],
+    "exclude_from_learned_actions": [
+      {
+        "names": ["throttle_2"],
+        "reason": "Single-engine aircraft; constant zero"
+      },
+      {
+        "names": ["reverse_1"],
+        "reason": "Non-reversing aircraft and an exact duplicate candidate of throttle_1 in all source frames"
+      },
+      {
+        "names": ["prop_1"],
+        "reason": "Fixed-pitch propeller; constant 0.5"
+      },
+      {
+        "names": ["roll_trim", "yaw_trim"],
+        "reason": "Constant at 0.003921628 and not demonstrated as pilot actions"
+      },
+      {
+        "names": ["speedbrake_handle", "gear_handle"],
+        "reason": "No speedbrake and fixed landing gear; inject immutable runtime values instead of learning them"
+      },
+      {
+        "names": ["ap_disconnect_cmd"],
+        "reason": "Constant zero and outside the manual normal-takeoff action set"
+      }
+    ]
+  },
+  "states": {
+    "core_closed_loop": [
+      {"name": "pitch_deg", "observed_range": [-48.69564437866211, 42.78717803955078], "meaningful_changes": 50254},
+      {"name": "roll_deg", "observed_range": [-104.80387115478516, 88.43981170654297], "meaningful_changes": 42687},
+      {"name": "heading_magnetic_deg", "observed_range": [0.010009765625, 359.9797058105469], "meaningful_changes": 49766, "transform": "runway-relative circular error or sin/cos"},
+      {"name": "airspeed_kts", "observed_range": [-26.787189483642578, 121.52726745605469], "meaningful_changes": 33769, "gate": "event and physical-range filter"},
+      {"name": "ground_speed_mps", "observed_range": [0.0000034808044802048244, 65.57400512695312], "meaningful_changes": 39448},
+      {"name": "vertical_speed_fpm", "observed_range": [-6172.52099609375, 3839.97119140625], "meaningful_changes": 51785, "gate": "event and physical-range filter"},
+      {"name": "altitude_ft", "observed_range": [40.15441131591797, 5951.4296875], "meaningful_changes": 29893, "transform": "runway-relative altitude when metadata is available"},
+      {"name": "roll_rate_deg_s", "observed_range": [-156.22267150878906, 124.29283905029297], "meaningful_changes": 48203},
+      {"name": "pitch_rate_deg_s", "observed_range": [-73.63607788085938, 65.11741638183594], "meaningful_changes": 48781},
+      {"name": "yaw_rate_deg_s", "observed_range": [-50.37382125854492, 42.86415481567383], "meaningful_changes": 50841},
+      {"name": "angle_of_attack_deg", "observed_range": [-179.98956298828125, 179.93458557128906], "meaningful_changes": 51096, "gate": "validate REP semantics and normal-flight envelope"},
+      {"name": "sideslip_deg", "observed_range": [-89.97966003417969, 21.300743103027344], "meaningful_changes": 49590, "gate": "validate REP semantics and normal-flight envelope"},
+      {"name": "normal_load_g", "observed_range": [-2.049741744995117, 4.166351795196533], "meaningful_changes": 23356, "gate": "event and physical-range filter"},
+      {"name": "axial_load_g", "observed_range": [-0.7520891427993774, 0.8015581965446472], "meaningful_changes": 27042},
+      {"name": "side_load_g", "observed_range": [-0.6273047924041748, 0.7546628713607788], "meaningful_changes": 21266},
+      {"name": "on_ground", "evidence_status": "not_collected_in_source_session"},
+      {"name": "agl_m", "evidence_status": "not_collected_in_source_session"},
+      {"name": "stall_warning_ratio", "evidence_status": "not_collected_in_source_session"},
+      {"name": "engine_rpm_1", "evidence_status": "not_collected_in_source_session"},
+      {"name": "fuel_flow_kg_sec_1", "evidence_status": "not_collected_in_source_session"}
+    ],
+    "navigation_procedure": [
+      {"name": "actual_flap_ratio", "evidence": "0 to 1 with 92 meaningful changes; correlation 0.9982 with flap_handle"},
+      {"name": "elevator_trim_ratio", "evidence": "Exact aligned duplicate of pitch_trim; use once as decision-time configuration"},
+      {"names": ["latitude_deg", "longitude_deg"], "transform": "runway-local along-track and cross-track; never raw absolute coordinates"},
+      {"name": "wind_speed_kts", "evidence_status": "not_collected_in_source_session"},
+      {"name": "wind_direction_deg_mag", "evidence_status": "not_collected_in_source_session", "transform": "runway-relative wind components"},
+      {
+        "derived_feature_set": [
+          "selected_nav_signal_valid",
+          "selected_nav_course_error",
+          "selected_nav_lateral_deviation",
+          "selected_nav_vertical_deviation",
+          "selected_nav_distance_nm"
+        ],
+        "sources": "Gate NAV1, NAV2, or GPS raw values by hsi_source_select, power, and signal flags",
+        "evidence": "NAV1 lateral, vertical, and DME changed 12132, 2771, and 29909 times; GPS lateral and distance changed 5870 and 31493 times"
+      }
+    ],
+    "quality_sync_auxiliary": [
+      {"names": ["elapsed_us", "seq", "t_ms", "valid"], "reason": "Causal alignment and per-value validity"},
+      {"names": ["sim_running_time_s", "sim_paused", "sim_in_replay", "sim_speed_actual"], "reason": "Exclude paused, replayed, accelerated, or stale frames"},
+      {"name": "flight_time_s", "reason": "Exact duplicate of sim_running_time_s in the source; retain only for audit"},
+      {"names": ["pitch_control_ratio", "roll_control_ratio", "yaw_control_ratio"], "reason": "Control mapping evidence; correlations with source inputs were 0.9953, 0.8333, and approximately 1.0"},
+      {"names": ["actual_elevator_deg", "actual_left_aileron_deg", "actual_right_aileron_deg", "actual_rudder_deg"], "reason": "Surface-response diagnostics pending causal lag and REP semantic validation"}
+    ],
+    "exclude_from_initial_model": [
+      {"names": ["heading_deg"], "reason": "Use one magnetic, runway-relative heading representation"},
+      {"names": ["elevation_m"], "reason": "Highly redundant with altitude_ft; correlation 0.999984 in the source"},
+      {"names": ["true_airspeed_m_s"], "reason": "Highly correlated with indicated airspeed; correlation 0.996823"},
+      {"names": ["flight_path_pitch_deg", "flight_path_heading_deg"], "reason": "Derived trajectory values; evaluate only in later ablation"},
+      {"names": ["actual_speedbrake_ratio", "aileron_trim_ratio", "rudder_trim_ratio"], "reason": "Constant and not applicable or demonstrated"},
+      {"names": ["adf1_power", "adf1_active_frequency_khz", "adf1_standby_frequency_khz", "adf1_card_heading_deg_mag", "adf1_relative_bearing_deg"], "reason": "Constant or not tied to the normal-takeoff task"},
+      {"names": ["ils_outer_marker", "ils_middle_marker", "ils_inner_marker"], "reason": "Constant zero and not relevant to normal takeoff"},
+      {"names": ["fms_target_altitude_ft", "fms_vertical_path_angle_deg", "fms_vertical_track_error_deg", "fms_distance_to_tod_nm"], "reason": "Constant or sentinel-valued in the source session"},
+      {"names": ["nav2_vertical_signal", "nav2_glideslope_flag", "nav2_vertical_deviation_dots", "gps1_vertical_deviation_dots", "gps1_has_vertical_guidance", "gps1_has_dme"], "reason": "Constant, unavailable, or sentinel-valued without semantic gating"}
+    ]
+  },
+  "promotion_requirements": [
+    "Collect multiple event-scoped normal-takeoff sessions with instructor boundaries and scores.",
+    "Validate every retained DataRef against cockpit indications on the REP G1000 aircraft.",
+    "Calibrate controls on the school hardware and resolve toe-brake values above 1.0.",
+    "Verify the seven appended survey states and derive runway-relative features.",
+    "Run held-out duplicate, validity, range, and activity evidence aggregation.",
+    "Create a new runtime Profile with a new profile_id and explicit manual approval."
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "events": [
+    {"id": "engine_failure", "label": "Engine Failure"},
+    {"id": "engine_fire", "label": "Engine Fire"},
+    {"id": "system_fault", "label": "System Fault"},
+    {"id": "windshear", "label": "Windshear"},
+    {"id": "go_around", "label": "Go-Around"},
+    {"id": "stall_recovery", "label": "Stall Recovery"},
+    {"id": "unstable_approach", "label": "Unstable Approach"},
+    {"id": "instructor_intervention", "label": "Instructor Intervention"},
+    {"id": "other", "label": "Other"}
+  ]
+}
+

@@ -87,6 +87,7 @@ struct ControlChannel {
     const char* dref;        // dataref（sendCTRL 写 / 人类操纵杆写）
     XPLMDataRef ref;
     bool is_int;             // gear 为 int
+    bool is_array;           // 数组型 dataref（读第 0 个元素）
     double deadband;         // 变化死区：超过则记一条 input_events
     double last;
     bool has_last;
@@ -386,7 +387,18 @@ void start_session() {
     std::ofstream mf(gSessionDir + "/manifest.json");
     mf << "{\"session_id\":\"" << gSessionId << "\",\"start_t_ms\":" << epoch_ms()
        << ",\"dataref_count\":" << gDataRefs.size()
-       << ",\"control_count\":" << gControls.size() << ",\"schema_version\":1}\n";
+       << ",\"control_count\":" << gControls.size()
+       << ",\"schema_version\":2"
+       << ",\"control_schema_version\":2"
+       << ",\"control_sample_hz\":" << static_cast<int>(1.0f / kSampleInterval)
+       << ",\"control_semantics\":\"commanded_controls\""
+       << ",\"control_datarefs\":{";
+    for (std::size_t i = 0; i < gControls.size(); ++i) {
+        if (i != 0) mf << ',';
+        mf << '\"' << json_escape(gControls[i].tool) << "\":\""
+           << json_escape(gControls[i].dref) << '\"';
+    }
+    mf << "}}\n";
 
     gRecording = true;
     gSampleCount = 0;
@@ -443,27 +455,54 @@ void do_event_end() {
 // dataref 取自 XPC sendCTRL 所写 / 人类操纵杆所写的同一批（已核实自 .xpc_ref/xpcPlugin 源码）。
 
 void load_controls() {
-    struct Def { const char* tool; const char* dref; bool is_int; double db; };
+    // 每个通道给多个候选 dataref，按优先级取第一个非 null 的（兼容不同机型/X-Plane 版本）。
+    // nullptr 结尾标记候选列表结束。
+    struct Def { const char* tool; const char* drefs[6]; bool is_int; double db; };
     const Def defs[] = {
-        {"set_pitch_cmd",  "sim/joystick/yoke_pitch_ratio",                  false, 0.02},
-        {"set_roll_cmd",   "sim/joystick/yoke_roll_ratio",                   false, 0.02},
-        {"set_rudder_cmd", "sim/joystick/yoke_heading_ratio",                false, 0.02},
-        {"set_throttle",   "sim/flightmodel2/engines/throttle_used_ratio[0]", false, 0.02},
-        {"set_speedbrake", "sim/flightmodel/controls/sbrkrqst",              false, 0.05},
-        {"set_flaps",      "sim/flightmodel/controls/flaprqst",              false, 0.05},
-        {"set_gear",       "sim/cockpit/switches/gear_handle_status",        true,  0.0},
+        {"set_pitch_cmd",
+         {"sim/joystick/yoke_pitch_ratio", nullptr}, false, 0.02},
+        {"set_roll_cmd",
+         {"sim/joystick/yoke_roll_ratio", nullptr}, false, 0.02},
+        {"set_rudder_cmd",
+         {"sim/joystick/yoke_heading_ratio", nullptr}, false, 0.02},
+        // 油门必须记录 commanded control，而不是 throttle_used_ratio 等受发动机状态影响的结果量。
+        // 先试驾驶舱 actuator，再回退到 X-Plane 的 throttle command 数组。
+        {"set_throttle",
+         {"sim/cockpit2/engine/actuators/throttle_ratio[0]",
+          "sim/cockpit2/engine/actuators/throttle_ratio",
+          "sim/flightmodel/engine/ENGN_thro[0]",
+          "sim/flightmodel/engine/ENGN_thro", nullptr}, false, 0.02},
+        {"set_speedbrake",
+         {"sim/flightmodel/controls/sbrkrqst",
+          "sim/cockpit2/controls/speedbrake_ratio", nullptr}, false, 0.05},
+        {"set_flaps",
+         {"sim/flightmodel/controls/flaprqst",
+          "sim/cockpit2/controls/flap_ratio", nullptr}, false, 0.05},
+        {"set_gear",
+         {"sim/cockpit/switches/gear_handle_status",
+          "sim/cockpit2/controls/gear_handle_down", nullptr}, true, 0.0},
         // parkbrake 状态：1=刹住、0=松开（松开即对应 agent 的 release_brakes 工具）
-        {"parkbrake",      "sim/flightmodel/controls/parkbrakel",            false, 0.0},
+        {"parkbrake",
+         {"sim/flightmodel/controls/parkbrake",
+          "sim/cockpit2/controls/parking_brake_ratio", nullptr}, false, 0.0},
     };
     gControls.clear();
     for (const auto& d : defs) {
-        XPLMDataRef ref = XPLMFindDataRef(d.dref);
+        XPLMDataRef ref = nullptr;
+        const char* found_dref = nullptr;
+        for (int j = 0; d.drefs[j] != nullptr && ref == nullptr; ++j) {
+            ref = XPLMFindDataRef(d.drefs[j]);
+            if (ref != nullptr) found_dref = d.drefs[j];
+        }
         if (ref == nullptr) { ++gSkippedRefs; continue; }
         ControlChannel c;
         c.tool = d.tool;
-        c.dref = d.dref;
+        c.dref = found_dref;  // 记下实际命中的 dataref（调试用）
         c.ref = ref;
         c.is_int = d.is_int;
+        // 检测是否为数组型 dataref（如 ENGN_thro 基名）→ sample_controls 用 XPLMGetDatavf 读元素 0
+        XPLMDataTypeID types = XPLMGetDataRefTypes(ref);
+        c.is_array = (types & xplmType_FloatArray) != 0;
         c.deadband = d.db;
         c.last = 0.0;
         c.has_last = false;
@@ -476,8 +515,16 @@ void sample_controls(long long t_ms) {
         std::string rec = "{\"t_ms\":" + std::to_string(t_ms) + ",\"controls\":{";
         bool first = true;
         for (auto& c : gControls) {
-            double v = c.is_int ? static_cast<double>(XPLMGetDatai(c.ref))
-                                : static_cast<double>(XPLMGetDataf(c.ref));
+            double v;
+            if (c.is_array) {
+                float buf[1];
+                XPLMGetDatavf(c.ref, buf, 0, 1);
+                v = static_cast<double>(buf[0]);
+            } else if (c.is_int) {
+                v = static_cast<double>(XPLMGetDatai(c.ref));
+            } else {
+                v = static_cast<double>(XPLMGetDataf(c.ref));
+            }
             if (!first) rec += ",";
             first = false;
             rec += "\"" + std::string(c.tool) + "\":" + num_str(v);

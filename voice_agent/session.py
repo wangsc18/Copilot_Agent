@@ -193,7 +193,7 @@ class OpenAIRealtimeSession(MockRealtimeSession):
 
     def _play_audio_loop(self, sd) -> None:
         try:
-            with sd.RawOutputStream(samplerate=self.config.sample_rate_hz, channels=1, dtype="int16", blocksize=0):
+            with sd.RawOutputStream(samplerate=self.config.tts_sample_rate_hz, channels=1, dtype="int16", blocksize=0):
                 while not self._audio_in_stop.is_set():
                     try:
                         chunk = self._play_queue.get(timeout=0.2)
@@ -496,7 +496,14 @@ class VolcengineRealtimeSession(VoiceSession):
         self._audio_thread: threading.Thread | None = None
         self._play_thread: threading.Thread | None = None
         self._ws = None
-        self._play_queue: queue.Queue[bytes] = queue.Queue(maxsize=256)
+        self._play_queue: queue.Queue[tuple[int, bytes]] = queue.Queue(maxsize=256)
+        self._playback_lock = threading.RLock()
+        self._playback_generation = 0
+        self._tts_request_generation: int | None = None
+        self._tts_stream_generation: int | None = None
+        self._tts_stream_type: str | None = None
+        self._tts_reply_id: str | None = None
+        self._pending_tts: str | None = None
         self._last_audio_stats_log_at = 0.0
         self._append_bytes_total = 0
         self._append_frames_total = 0
@@ -544,6 +551,40 @@ class VolcengineRealtimeSession(VoiceSession):
                 pass
 
     def speak_text(self, text: str) -> bool:
+        with self._playback_lock:
+            if self._push_to_talk_enabled and self._push_to_talk_pressed:
+                return False
+            clean = (text or "").strip()
+            if not clean or self._ws is None or not self._protocol.session_id:
+                return False
+            self._invalidate_playback()
+            self._pending_tts = clean
+            if self._tts_request_generation is None:
+                return self._send_pending_tts()
+            self._log(f"[voice_session] TTS latest text replaced pending generation={self._playback_generation}")
+            return True
+
+    def _send_pending_tts(self) -> bool:
+        text = self._pending_tts
+        if not text or self._push_to_talk_enabled and self._push_to_talk_pressed:
+            return False
+        self._pending_tts = None
+        self._tts_request_generation = self._playback_generation
+        self._tts_reply_id = None
+        if self._tts_stream_type in {None, "chat_tts_text"}:
+            self._tts_stream_generation = self._tts_request_generation
+        try:
+            sent = self._speak_text(text)
+        except Exception:
+            self._tts_request_generation = None
+            self._tts_stream_generation = None
+            raise
+        if not sent:
+            self._tts_request_generation = None
+            self._tts_stream_generation = None
+        return sent
+
+    def _speak_text(self, text: str) -> bool:
         clean = (text or "").strip()
         if not clean or self._ws is None or not self._protocol.session_id:
             return False
@@ -565,7 +606,7 @@ class VolcengineRealtimeSession(VoiceSession):
         )
         self._tts_playback_allowed_until = time.time() + max(8.0, min(45.0, len(clean) / 6.0))
         self.orchestrator.transition(VoiceEventType.AGENT_SPEAKING, {"source": "volc_chat_tts_text"})
-        self._log("[voice_session] ChatTTSText queued")
+        self._log(f"[voice_session] ChatTTSText sent generation={self._tts_request_generation}")
         return True
 
     def allow_gateway_tts(self, allowed: bool, *, ttl_s: float = 8.0) -> None:
@@ -580,8 +621,37 @@ class VolcengineRealtimeSession(VoiceSession):
         was_pressed = self._push_to_talk_pressed
         self._push_to_talk_pressed = bool(pressed)
         self._log(f"[voice_session] push_to_talk_pressed={self._push_to_talk_pressed}")
+        if self._push_to_talk_enabled and self._push_to_talk_pressed and not was_pressed:
+            self._interrupt_playback()
         if self._push_to_talk_enabled and was_pressed and not self._push_to_talk_pressed:
             self._end_push_to_talk_turn()
+
+    def _invalidate_playback(self) -> None:
+        self._playback_generation += 1
+        self._tts_playback_allowed_until = 0.0
+        self._gateway_tts_allowed_until = 0.0
+        while True:
+            try:
+                self._play_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _interrupt_playback(self) -> None:
+        with self._playback_lock:
+            self._invalidate_playback()
+            self._pending_tts = None
+        self.orchestrator.transition(VoiceEventType.BARGE_IN, {"source": "push_to_talk"})
+        self._log("[voice_session] playback_interrupted_by_pilot")
+
+    def _queue_tts_audio(self, audio: bytes) -> bool:
+        with self._playback_lock:
+            if not self._should_play_tts_audio():
+                return False
+            try:
+                self._play_queue.put_nowait((self._playback_generation, audio))
+                return True
+            except queue.Full:
+                return False
 
     def set_ptt_key(self, key: str) -> None:
         self._ptt_key = (key or "f12").strip().lower() or "f12"
@@ -746,14 +816,28 @@ class VolcengineRealtimeSession(VoiceSession):
         return None
 
     def _play_audio_loop(self, sd) -> None:
-        with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16", blocksize=0) as stream:
+        with sd.RawOutputStream(
+            samplerate=self.config.tts_sample_rate_hz,
+            channels=1,
+            dtype="int16",
+            blocksize=0,
+        ) as stream:
             while not self._stop_event.is_set():
                 try:
-                    chunk = self._play_queue.get(timeout=0.2)
+                    generation, chunk = self._play_queue.get(timeout=0.2)
                 except queue.Empty:
                     continue
                 if chunk:
-                    stream.write(chunk)
+                    self._play_audio_chunk(stream, generation, chunk)
+
+    def _play_audio_chunk(self, stream, generation: int, chunk: bytes) -> None:
+        # Bound a blocking device write to one audio frame so PTT can interrupt it.
+        frame_bytes = max(2, int(self.config.tts_sample_rate_hz * self.config.frame_ms / 1000) * 2)
+        for offset in range(0, len(chunk), frame_bytes):
+            if (self._stop_event.is_set() or generation != self._playback_generation
+                    or self._push_to_talk_enabled and self._push_to_talk_pressed):
+                break
+            stream.write(chunk[offset:offset + frame_bytes])
 
     def _send_start_session(self) -> None:
         input_mod = (_read_env("DOUBAO_INPUT_MOD") or "keep_alive").strip() or "keep_alive"
@@ -785,7 +869,7 @@ class VolcengineRealtimeSession(VoiceSession):
             "asr": {"audio_info": {"format": "pcm", "sample_rate": self.config.sample_rate_hz, "channel": 1}, "extra": {}},
             "tts": {
                 "speaker": _read_env("VOLCENGINE_TTS_SPEAKER") or "zh_female_vv_jupiter_bigtts",
-                "audio_config": {"channel": 1, "format": "pcm_s16le", "sample_rate": 24000},
+                "audio_config": {"channel": 1, "format": "pcm_s16le", "sample_rate": self.config.tts_sample_rate_hz},
                 "extra": {},
             },
         }
@@ -807,16 +891,21 @@ class VolcengineRealtimeSession(VoiceSession):
                 return
             audio = packet.get("payload_audio")
             if isinstance(audio, (bytes, bytearray)) and audio:
-                try:
-                    self._play_queue.put_nowait(bytes(audio))
-                except queue.Full:
-                    pass
+                if not self._queue_tts_audio(bytes(audio)):
+                    return
                 self.orchestrator.transition(VoiceEventType.AGENT_SPEAKING, {"source": "volc_audio"})
                 self._log("[voice_session] Streaming")
             return
         payload = packet.get("payload_msg") if isinstance(packet.get("payload_msg"), dict) else {}
         payload_audio = packet.get("payload_audio")
         if event == VolcengineBinaryProtocol.EVENT_SESSION_STARTED:
+            with self._playback_lock:
+                self._invalidate_playback()
+                self._tts_request_generation = None
+                self._tts_stream_generation = None
+                self._tts_stream_type = None
+                self._tts_reply_id = None
+                self._pending_tts = None
             self._session_started.set()
             self._log("[voice_session] Session Started")
             return
@@ -864,6 +953,14 @@ class VolcengineRealtimeSession(VoiceSession):
                     self._log("[voice_session] suppressed gateway ChatEnded text")
             return
         if event == VolcengineBinaryProtocol.EVENT_TTS_SENTENCE_START:
+            with self._playback_lock:
+                kind = payload.get("tts_type")
+                if kind:
+                    self._tts_stream_type = kind
+                    self._tts_stream_generation = (self._tts_request_generation
+                                                   if kind == "chat_tts_text" else None)
+                    if kind == "chat_tts_text":
+                        self._tts_reply_id = payload.get("reply_id")
             txt = str(payload.get("text") or "").strip()
             if txt and self._should_play_tts_audio():
                 self.orchestrator.transition(VoiceEventType.ASR_PARTIAL, {"text": txt, "source": "volc_tts_sentence", "role": "agent"})
@@ -874,10 +971,8 @@ class VolcengineRealtimeSession(VoiceSession):
                 return
             audio = packet.get("payload_audio")
             if isinstance(audio, (bytes, bytearray)) and audio:
-                try:
-                    self._play_queue.put_nowait(bytes(audio))
-                except queue.Full:
-                    pass
+                if not self._queue_tts_audio(bytes(audio)):
+                    return
             self.orchestrator.transition(VoiceEventType.AGENT_SPEAKING, {"source": "volc_tts"})
             return
         if event == VolcengineBinaryProtocol.EVENT_TTS_SENTENCE_END:
@@ -887,11 +982,25 @@ class VolcengineRealtimeSession(VoiceSession):
             self._log("[voice_session] TTS sentence end")
             return
         if event == VolcengineBinaryProtocol.EVENT_TTS_ENDED:
-            txt = str(payload.get("text") or "").strip()
-            if txt and self._should_play_tts_audio():
-                self.orchestrator.transition(VoiceEventType.ASR_FINAL, {"text": txt, "source": "volc_tts_end", "role": "agent"})
-            self._tts_playback_allowed_until = 0.0
-            self.orchestrator.transition(VoiceEventType.SILENCE_TIMEOUT, {"source": "volc_tts_end"})
+            with self._playback_lock:
+                txt = str(payload.get("text") or "").strip()
+                if txt and self._should_play_tts_audio():
+                    self.orchestrator.transition(VoiceEventType.ASR_FINAL, {"text": txt, "source": "volc_tts_end", "role": "agent"})
+                backend_done = self._tts_request_generation is not None and (
+                    payload.get("reply_id") == self._tts_reply_id if self._tts_reply_id is not None
+                    else self._tts_stream_type in {None, "chat_tts_text"})
+                if backend_done:
+                    completed = self._tts_request_generation
+                    self._tts_request_generation = None
+                    self._tts_reply_id = None
+                    self._tts_playback_allowed_until = 0.0
+                    self._log(f"[voice_session] TTS synthesis ended generation={completed}")
+                if backend_done or self._tts_stream_type != "chat_tts_text":
+                    self._tts_stream_generation = None
+                    self._tts_stream_type = None
+                started_latest = backend_done and self._send_pending_tts()
+            if not self._push_to_talk_pressed and not started_latest:
+                self.orchestrator.transition(VoiceEventType.SILENCE_TIMEOUT, {"source": "volc_tts_end"})
             return
         if event == VolcengineBinaryProtocol.EVENT_USAGE_RESPONSE:
             self._log("[voice_session] usage response received")
@@ -938,8 +1047,13 @@ class VolcengineRealtimeSession(VoiceSession):
             )
 
     def _should_play_tts_audio(self) -> bool:
+        if self._push_to_talk_enabled and self._push_to_talk_pressed:
+            return False
         now = time.time()
-        return now <= self._tts_playback_allowed_until or now <= self._gateway_tts_allowed_until
+        backend_current = (self._tts_stream_generation is not None
+                           and self._tts_stream_generation == self._playback_generation)
+        return ((backend_current and now <= self._tts_playback_allowed_until)
+                or (self._tts_stream_generation is None and now <= self._gateway_tts_allowed_until))
 
 
 def build_voice_session(config: VoiceConfig, orchestrator: VoiceOrchestrator, *, log_fn: VoiceLogFn | None = None) -> VoiceSession:

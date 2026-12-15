@@ -1,0 +1,7 @@
+.venv
+data
+dist
+tests
+__pycache__
+*.pyc
+.DS_Store

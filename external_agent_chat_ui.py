@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 """Main desktop console for the X-Plane Co-Pilot.
 
@@ -22,31 +22,113 @@ import threading
 import time
 import tkinter as tk
 import traceback
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tkinter import ttk
 from typing import Any
 
-from agent_core.copilot_core import Action, ActionPlan, ActionType, ControlMode
-from agent_core.copilot_guard_executor import ActionExecutor, ActionGuard
-from agent_core.proactive_watchdog import ProactiveEvent, ProactiveWatchdog, ProactiveWatchdogConfig
-from agent_core.copilot_situation import SituationInferenceEngine
-from agent_core.copilot_state_monitor import FlightStateMonitor
-
-
 from agent_core.agent_tools import (
-    _load_fast_path_policy,
     AgentToolBridge,
     ChatState,
     FastCommandRouter,
     FastPathDecision,
+    _load_fast_path_policy,
     load_fast_path_policy,
     parse_agent_payload,
+    parse_tool_arguments_object,
 )
+from agent_core.aircraft_profile import AircraftProfile, load_aircraft_profile
 from agent_core.background_tools import BackgroundToolJob
+from agent_core.control_sequence import CONTROL_SEQUENCE_SEMANTICS_PROMPT
+from agent_core.control_sequence_runtime import ControlSequenceRuntimeEvent
+from agent_core.copilot_guard_executor import ActionExecutor, ActionGuard
+from agent_core.copilot_situation import SituationInferenceEngine
+from agent_core.copilot_state_monitor import FlightStateMonitor
+from agent_core.domain_knowledge import load_reference_pack, reference_messages
+from agent_core.jev_control import GOAL_PLANNER_PROMPT, parse_jev_goal
+from agent_core.jev_router import JevInteractionRouter, JevRoutingDecision, ROUTES, ROUTE_INSTRUCTIONS, TASK_UPDATES
+from agent_core.interaction_domain import INTERACTION_PROMPT, compact_model_context
+from agent_core.xplane_interaction import XPLANE_DOMAIN, dispatch_xplane_interaction
+from agent_core.semantic_watchdog import SemanticWatchdog
+from agent_core.proactive_speech import (SPEAK_SCHEMA, RECENT_DIALOGUE_MESSAGES, CommunicationMemory,
+                                        TARGET_TOOL, SupervisionBrief, parse_targets,
+                                        check_speech_grounding, read_speech_choice, target_tool_schema)
+from agent_core.initial_response import InitialResponseLibrary, execution_reference
+from agent_core.exception_response import (EXCEPTION_TOOL, exception_prompt, exception_tool_schema,
+                                           parse_exception_response)
+from agent_core.run_log import AgentRunLog
+from agent_core.navigation_context import compact_navigation_status
+from agent_core.proactive_watchdog import (
+    ProactiveEvent,
+    ProactiveWatchdog,
+    ProactiveWatchdogConfig,
+)
 from agent_core.sop_policy import load_sop_policy
 from agent_core.sop_workflow import SopWorkflowEngine, load_sop_workflow
-from voice_agent import VoiceConfig, VoiceEventType, VoiceOrchestrator, select_and_start_voice_session
+from agent_core.utterance_analysis import UtteranceAnalysis, analyze_utterance
+from voice_agent import (
+    VoiceConfig,
+    VoiceEventType,
+    VoiceOrchestrator,
+    select_and_start_voice_session,
+)
+
+DEFAULT_CONTROL_PLANNER_MAX_TOKENS = 1600
+MAX_CONTROL_PLANNER_MAX_TOKENS = 3200
+CONTROL_PLANNER_TRUNCATION_RETRY_MULTIPLIER = 2
+DEFAULT_CONTROL_PLANNER_TIMEOUT_S = 20.0
+MAX_CONTROL_PLANNER_TIMEOUT_S = 20.0
+
+
+def _is_likely_truncated_tool_json(
+    argument_text: str,
+    error: Exception,
+    finish_reason: str | None,
+) -> bool:
+    """Identify incomplete provider output without treating general bad JSON as truncation."""
+
+    if finish_reason == "length":
+        return True
+    if not isinstance(error, json.JSONDecodeError):
+        return False
+    stripped = argument_text.rstrip()
+    if error.pos >= len(stripped):
+        return True
+    return error.msg.startswith("Unterminated string")
+
+
+def _compact_control_planner_state_context(
+    state_context: dict[str, Any],
+) -> dict[str, Any]:
+    """Keep one semantic navigation copy and only control-relevant summary fields."""
+
+    summary = state_context.get("summary")
+    compact_summary = None
+    if isinstance(summary, dict):
+        compact_summary = summary if summary.get("schema_version") == 2 else {
+            key: summary[key]
+            for key in ("token", "jumps", "navigation_trend", "window_s")
+            if summary.get(key) is not None
+        }
+    compact = {
+        "phase": state_context.get("phase"),
+        "risks": state_context.get("risks"),
+        "summary": compact_summary,
+        "latest": state_context.get("latest"),
+        "navigation": state_context.get("navigation"),
+    }
+    control = state_context.get("control") or {}
+    if control.get("backend") == "jev_control":
+        compact["jev_progress"] = {
+            key: control.get(key) for key in (
+                "current_tactic", "last_decision", "recent_decisions", "reason",
+                "low_level", "controller", "autopilot", "autopilot_command",
+                "effective_autopilot_command", "local_controller", "command_confirmed",
+                "skill_stage", "stage_revision", "handoff_pending", "skill_feedback",
+                "transition_holds", "execution_status", "request_id", "intervention")
+        }
+    return compact
 
 
 @dataclass(frozen=True)
@@ -71,6 +153,31 @@ def _log_dialogue(role: str, text: str, source: str = "chat") -> None:
         pass
 
 
+def _parse_strict_agent_payload(text: str) -> tuple[str, str] | None:
+    raw = (text or "").strip()
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        value = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(value, dict):
+        return None
+    reply = value.get("reply")
+    overlay = value.get("overlay")
+    if not isinstance(reply, str) or not reply.strip():
+        return None
+    reply = reply.strip()
+    # An optional display summary must not discard a valid spoken answer.
+    overlay = overlay.strip() if isinstance(overlay, str) and overlay.strip() else reply
+    reply_limit = 120 if re.search(r"[\u3400-\u9fff]", reply) else 240
+    if len(reply) > reply_limit:
+        return None
+    return reply, overlay[:90]
+
+
 class ExternalAgentChatApp:
     def __init__(
         self,
@@ -85,6 +192,39 @@ class ExternalAgentChatApp:
 
         # OPENAI_MODEL env 覆盖构造默认；为将来切到本地微调模型留入口
         self.model = os.getenv("OPENAI_MODEL") or model
+        self._control_planner_max_tokens = max(
+            512,
+            min(
+                int(
+                    os.getenv(
+                        "CONTROL_PLANNER_MAX_TOKENS",
+                        str(DEFAULT_CONTROL_PLANNER_MAX_TOKENS),
+                    )
+                ),
+                MAX_CONTROL_PLANNER_MAX_TOKENS,
+            ),
+        )
+        self._control_planner_retry_on_truncation = os.getenv(
+            "CONTROL_PLANNER_RETRY_ON_TRUNCATION",
+            "true",
+        ).strip().lower() in {"1", "true", "yes", "on"}
+        self._control_planner_timeout_s = max(
+            1.0,
+            min(
+                float(
+                    os.getenv(
+                        "CONTROL_PLANNER_TIMEOUT_S",
+                        str(DEFAULT_CONTROL_PLANNER_TIMEOUT_S),
+                    )
+                ),
+                MAX_CONTROL_PLANNER_TIMEOUT_S,
+            ),
+        )
+        self._control_replan_timeout_s = max(1.0, min(float(os.getenv("CONTROL_REPLAN_TIMEOUT_S", "2.5")), 4.0))
+        self._chat_max_tokens = max(128, min(int(os.getenv("CHAT_MAX_TOKENS", "400")), 800))
+        self._chat_timeout_s = max(1.0, min(float(os.getenv("CHAT_TIMEOUT_S", "6.0")), 20.0))
+        thinking_mode = (os.getenv("DEEPSEEK_THINKING_MODE") or "disabled").strip().lower()
+        self._deepseek_thinking_mode = thinking_mode if thinking_mode in {"enabled", "disabled"} else "disabled"
         self.voice_config = VoiceConfig.from_env()
         self.voice = VoiceOrchestrator(self.voice_config)
         self.voice_session = None
@@ -121,18 +261,34 @@ class ExternalAgentChatApp:
         self._strategy_delta: dict[str, Any] = {}
         self._stop_strategy = threading.Event()
         self.state = ChatState()
+        self.supervision = SupervisionBrief()
+        self.communication = CommunicationMemory()
         self.client = self._init_openai_client()
         self.plugin_host = plugin_host
         self.plugin_port = plugin_port
-        self.monitor = FlightStateMonitor(
+        self.monitor = FlightStateMonitor.from_env(
             xp_host=xp_host,
             xp_port=xp_port,
-            sample_hz=2.0,
             timeout_ms=1000,
         )
-        self.situation_engine = SituationInferenceEngine()
+        print(
+            "[state_monitor_config] "
+            f"live_hz={self.monitor.sample_hz:g} "
+            f"collection_hz={self.monitor.collection_hz:g}",
+            flush=True,
+        )
         base_dir = Path(__file__).resolve().parent
+        self.aircraft_profile = load_aircraft_profile(
+            base_dir,
+            (os.getenv("COPILOT_AIRCRAFT_PROFILE") or "xp11-default-c172sp-v1").strip(),
+        )
+        self.situation_engine = SituationInferenceEngine(profile=self.aircraft_profile)
         self.sop_policy = load_sop_policy(base_dir)
+        self.domain_knowledge = None
+        if os.getenv("COPILOT_DOMAIN_KNOWLEDGE", "true").strip().lower() in {"1", "true", "yes", "on"}:
+            knowledge_path = Path(os.getenv("COPILOT_DOMAIN_KNOWLEDGE_PATH",
+                                          "config/domain_knowledge/c172_systems.json"))
+            self.domain_knowledge = load_reference_pack(base_dir / knowledge_path)
         self.sop_workflow = load_sop_workflow(base_dir)
         self.workflow_engine = SopWorkflowEngine(self.sop_workflow)
         self.guard = ActionGuard(sop_policy=self.sop_policy)
@@ -150,9 +306,31 @@ class ExternalAgentChatApp:
             guard=self.guard,
             executor=self.executor,
             workflow_engine=self.workflow_engine,
+            aircraft_profile=self.aircraft_profile,
         )
+        self.control_replan_events: queue.Queue[ControlSequenceRuntimeEvent] = queue.Queue(maxsize=16)
+        self._control_replan_seen: set[tuple[str, str, str]] = set()
+        self._control_replan_lock = threading.Lock()
+        self._control_replan_inflight = False
+        self.tools.control_runtime.add_event_listener(self._on_control_sequence_event)
         self.fast_router = FastCommandRouter(self.tools, policy=self.fast_policy)
+        interaction_mode = os.getenv(
+            "COPILOT_INTERACTION_ROUTER",
+            "jev" if self.tools.control_backend.value == "jev_control" else "legacy",
+        ).strip().lower()
+        if interaction_mode not in {"jev", "legacy"}:
+            raise ValueError("COPILOT_INTERACTION_ROUTER must be jev or legacy")
+        self.jev_router = JevInteractionRouter(domain=XPLANE_DOMAIN) if interaction_mode == "jev" else None
+        self.partner_observer = None
+        if os.getenv("COPILOT_QWEN_OBSERVER", "0").strip().lower() in {"1", "true", "yes", "on"}:
+            try:
+                from agent_core.partner_observer import PartnerObserver
+                self.partner_observer = PartnerObserver(self.monitor.get_partner_window, self._log_terminal)
+                self.monitor.enable_partner_sampling()
+            except Exception as exc:
+                self._log_terminal(f"[qwen_observer] disabled: {type(exc).__name__}: {exc}")
         self.monitor.start()
+        self.tools.start()
         self.proactive_events: queue.Queue[ProactiveEvent] = queue.Queue(maxsize=64)
         self.proactive_watchdog = ProactiveWatchdog(
             monitor=self.monitor,
@@ -160,6 +338,24 @@ class ExternalAgentChatApp:
             on_event=self._enqueue_proactive_event,
             config=ProactiveWatchdogConfig(),
         )
+        if self.jev_router is not None:
+            self.initial_response_library = None
+            if (getattr(self.tools.control_runtime, "supports_skill_policy", False)
+                    and os.getenv("JEV_INITIAL_RESPONSES", "true").strip().lower() in {"1", "true", "yes", "on"}
+                    and os.getenv("JEV_EXCEPTION_CONTROL", "1").strip().lower() in {"1", "true", "yes", "on"}):
+                path = Path(os.getenv("JEV_INITIAL_RESPONSE_PATH", "config/initial_responses/c172.json"))
+                if not path.is_absolute():
+                    path = Path(__file__).resolve().parent / path
+                self.initial_response_library = InitialResponseLibrary(path)
+                self._log_terminal("[initial_response_library] " + json.dumps({
+                    "path": str(path), "policies": list(self.initial_response_library.policies)}, ensure_ascii=False))
+            self.proactive_watchdog = SemanticWatchdog(
+                read_context=self._proactive_context,
+                on_event=self._enqueue_semantic_attention, log=self._log_terminal, domain=XPLANE_DOMAIN,
+                poll_hz=float(os.getenv("JEV_ATTENTION_HZ", "1.0")),
+                response_options=(self.initial_response_library.options if self.initial_response_library else None),
+                on_response=(self._apply_initial_response if self.initial_response_library else None),
+            )
         self.proactive_watchdog.start()
         self._stop_background = threading.Event()
         self._proactive_thread = threading.Thread(target=self._run_proactive_worker, daemon=True, name="proactive_worker")
@@ -328,6 +524,7 @@ class ExternalAgentChatApp:
         if self._voice_ptt_pressed:
             return
         self._voice_ptt_pressed = True
+        self._last_voice_input_started = time.monotonic()
         if self.voice_session is not None:
             self.voice_session.set_push_to_talk_pressed(True)
         self._set_status(self.voice_ptt_hint_var.get())
@@ -373,7 +570,7 @@ class ExternalAgentChatApp:
                 "voice_apply_failed": "应用语音设置失败：{error}",
                 "voice_backend_processing": "正在通过后台 agent 处理语音指令...",
                 "processing": "处理中...",
-                "tts_queued": "TTS Playback: 后台结果已加入播报队列",
+                "tts_queued": "TTS Playback: 最新回复已提交播报",
                 "tts_unavailable": "TTS Playback 不可用；后台结果已显示在 UI",
             },
             "en": {
@@ -404,7 +601,7 @@ class ExternalAgentChatApp:
                 "voice_apply_failed": "Apply voice settings failed: {error}",
                 "voice_backend_processing": "Processing voice command via backend agent...",
                 "processing": "Processing...",
-                "tts_queued": "TTS Playback: backend result queued",
+                "tts_queued": "TTS Playback: latest reply submitted",
                 "tts_unavailable": "TTS Playback unavailable; backend result shown in UI",
             },
         }
@@ -612,10 +809,22 @@ class ExternalAgentChatApp:
         from openai import OpenAI
 
         base_url = os.getenv("OPENAI_BASE_URL")
-        kwargs: dict[str, Any] = {"api_key": api_key}
+        kwargs: dict[str, Any] = {
+            "api_key": api_key,
+            "max_retries": max(0, min(int(os.getenv("OPENAI_MAX_RETRIES", "0")), 2)),
+        }
         if base_url:
             kwargs["base_url"] = base_url
         return OpenAI(**kwargs)
+
+    def _model_request_overrides(self) -> dict[str, Any]:
+        """Apply provider-specific latency controls only when using DeepSeek."""
+        model = str(getattr(self, "model", "") or "").lower()
+        base_url = (os.getenv("OPENAI_BASE_URL") or "").lower()
+        if "deepseek" not in model and "api.deepseek.com" not in base_url:
+            return {}
+        mode = getattr(self, "_deepseek_thinking_mode", "disabled")
+        return {"extra_body": {"thinking": {"type": mode}}}
 
     def _append_chat(self, role: str, text: str) -> None:
         role_key = role.strip().lower()
@@ -834,7 +1043,75 @@ class ExternalAgentChatApp:
             self._pending_bg_summaries.clear()
             return out
 
-    def _enqueue_proactive_event(self, event: ProactiveEvent) -> None:
+    def _apply_initial_response(self, key, event):
+        library = self.initial_response_library
+        metadata = library.metadata(key)
+        context = event["context"]
+        started = time.monotonic()
+        if metadata["kind"] == "control":
+            result = self.tools.control_runtime.apply_initial_response(library, key, context)
+        else:
+            observed = (context.get("latest") or {}).get("timestamp_s")
+            maximum_age = self.tools.control_runtime.max_state_age_s
+            result = ({"ok": True, "disposition": "notify_only"} if isinstance(observed, (int, float))
+                      and 0 <= time.time() - observed <= maximum_age else
+                      {"ok": False, "error": "stale_initial_observation"})
+        record = {"policy_id": key, "version": metadata["version"], "kind": metadata["kind"],
+                  "validation_status": metadata["validation_status"], "effect": metadata["effect"],
+                  "exit": metadata["exit"], "ok": result.get("ok", False),
+                  "deduped": result.get("deduped", False), "error": result.get("error"),
+                  "detail": result.get("detail"), "disposition": result.get("disposition"),
+                  "plan_id": result.get("plan_id"), "mode": result.get("mode"),
+                  "observation_timestamp_s": (context.get("latest") or {}).get("timestamp_s"),
+                  "timestamp_s": time.time(), "submission_ms": round((time.monotonic() - started) * 1000, 1)}
+        self._log_terminal("[initial_response_result] " + json.dumps(record, ensure_ascii=False))
+        if record["ok"] and not record["deduped"]:
+            language = "en" if self._current_voice_lang() == "en" else "zh"
+            text = metadata["notice"][language]
+            self.root.after(0, lambda: self._show_initial_response(text, started))
+        return record
+
+    def _show_initial_response(self, text, started):
+        self._deliver_proactive_speech(text, text, started, source="initial_response")
+
+    def _deliver_proactive_speech(self, text, overlay, started, *, source, voice_text=None,
+                                 topic=None, change="new", urgency="caution"):
+        """Single UI-thread output for unsolicited messages; never changes control authority."""
+        if source == "speak_to_user":
+            if not self.communication.accept(topic, change, text,
+                    supervision_revision=self.supervision.snapshot()["revision"],
+                    cooldown_s=self.proactive_watchdog.cooldown_s, urgency=urgency):
+                self._log_terminal("[proactive_suppressed] " + json.dumps({
+                    "reason": "topic_already_communicated", "topic": topic, "change": change,
+                    "urgency": urgency}, ensure_ascii=False))
+                return False
+        else:
+            self.communication.record_reply(text, source=source)
+        self.state.append("assistant", text)
+        self._last_proactive_reply = text
+        self._append_chat("Agent", text)
+        self._send_overlay_to_plugin(overlay)
+        self._set_status(("Co-pilot: " if self._current_voice_lang() == "en" else "副驾驶：") + overlay)
+        self._log_terminal("[proactive_speech] " + json.dumps({
+            "source": source, "reply": text, "topic": topic, "change": change, "urgency": urgency,
+            "timestamp_s": time.time()}, ensure_ascii=False))
+        if source == "initial_response":
+            self._log_terminal("[initial_response_notice] " + text)
+        ExternalAgentChatApp._speak_proactive_result(self, voice_text or text, started)
+        return True
+
+    def _current_speech_event(self, event):
+        trigger = (event.semantic_context or {}).get("context") or {}
+        revision = (trigger.get("supervision") or {}).get("revision", 0)
+        return revision == self.supervision.snapshot()["revision"]
+
+    def _enqueue_semantic_attention(self, payload: dict[str, Any]) -> bool:
+        return self._enqueue_proactive_event(ProactiveEvent(
+            event_type="semantic_attention", severity="review", phase="", risks=[], key_metrics={},
+            confidence=payload["decision"].get("confidence") or 0.0, semantic_context=payload,
+        ))
+
+    def _enqueue_proactive_event(self, event: ProactiveEvent) -> bool:
         try:
             self.proactive_events.put_nowait(event)
             self._log_terminal(
@@ -850,10 +1127,809 @@ class ExternalAgentChatApp:
                     ensure_ascii=False,
                 )
             )
+            return True
         except queue.Full:
             self._log_terminal("[proactive_event] dropped because queue is full")
+            return False
 
-    def _build_proactive_messages(self, event: ProactiveEvent) -> list[dict[str, str]]:
+    def _on_control_sequence_event(self, event: ControlSequenceRuntimeEvent) -> None:
+        backend = ExternalAgentChatApp._control_backend_name(self)
+        self._log_terminal(
+            "[control_runtime_event] "
+            + json.dumps({"backend": backend, **event.to_dict()}, ensure_ascii=False)
+        )
+        if backend == "reactive_policy":
+            return
+        should_replan = event.status == "replan_required"
+        if not should_replan:
+            return
+        try:
+            self.control_replan_events.put_nowait(event)
+            # The UI's existing poll drains this queue. Calling Tk here waits for
+            # the UI while the runtime holds its lock; the UI also reads that lock.
+        except queue.Full:
+            self._log_terminal("[control_sequence_event] replan queue full; event dropped")
+
+    def _schedule_control_replan(self) -> None:
+        if ExternalAgentChatApp._control_backend_name(self) == "reactive_policy":
+            return
+        if self.fast_inflight or self.llm_inflight or self.proactive_inflight or self._control_replan_inflight:
+            return
+        try:
+            event = self.control_replan_events.get_nowait()
+        except queue.Empty:
+            return
+        authorization = self.tools.control_runtime.current_task()
+        if authorization is None:
+            self.control_replan_events.task_done()
+            return
+        control_status = self.tools.control_status()
+        active_plan = control_status.get("active_plan") or {}
+        if event.task_id != authorization.task_id or event.plan_id != active_plan.get("plan_id"):
+            self.control_replan_events.task_done()
+            self._log_terminal(
+                "[control_replan_discarded] "
+                + json.dumps(
+                    {
+                        "reason": "obsolete_event",
+                        "event_task_id": event.task_id,
+                        "current_task_id": authorization.task_id,
+                        "event_plan_id": event.plan_id,
+                        "active_plan_id": active_plan.get("plan_id"),
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return
+        key = (authorization.task_id, str(event.plan_id or ""), event.reason)
+        if key in self._control_replan_seen:
+            self.control_replan_events.task_done()
+            return
+        self._control_replan_seen.add(key)
+        self.control_replan_events.task_done()
+        with self._control_replan_lock:
+            self._control_replan_inflight = True
+        threading.Thread(
+            target=self._run_hidden_control_replan,
+            args=(event, authorization.generation),
+            daemon=True,
+            name="control_artifact_replan",
+        ).start()
+
+    def _control_backend_name(self) -> str:
+        tools = getattr(self, "tools", None)
+        backend = getattr(tools, "control_backend", None)
+        value = getattr(backend, "value", backend)
+        if value in {"sequence", "timed_code", "reactive_policy", "jev_control"}:
+            return str(value)
+        tool_name = getattr(tools, "control_tool_name", "execute_control_sequence_plan")
+        return {
+            "execute_timed_control_program": "timed_code",
+            "execute_flight_policy": "reactive_policy",
+            "execute_jev_goal": "jev_control",
+        }.get(str(tool_name), "sequence")
+
+    def _control_tool_name(self) -> str:
+        tools = getattr(self, "tools", None)
+        name = getattr(tools, "control_tool_name", None)
+        if isinstance(name, str) and name:
+            return name
+        return {
+            "sequence": "execute_control_sequence_plan",
+            "timed_code": "execute_timed_control_program",
+            "reactive_policy": "execute_flight_policy",
+            "jev_control": "execute_jev_goal",
+        }[ExternalAgentChatApp._control_backend_name(self)]
+
+    def _tool_schemas_for_backend(self) -> list[dict[str, Any]]:
+        tools = getattr(self, "tools", None)
+        backend = getattr(tools, "control_backend", None)
+        if backend is None:
+            backend = ExternalAgentChatApp._control_backend_name(self)
+        profile = getattr(tools, "aircraft_profile", None)
+        tuning = getattr(profile, "reactive_policy", None)
+        return AgentToolBridge.tool_schemas(
+            control_backend=backend,
+            reactive_tuning=tuning,
+        )
+
+    def _submit_control_artifact(self, arguments: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        submit = getattr(self.tools, "submit_control_artifact", None)
+        if callable(submit):
+            return submit(arguments, **kwargs)
+        # Compatibility for unit-test doubles and older bridge instances.
+        return self.tools.submit_control_sequence(arguments, **kwargs)
+
+    def _control_planner_prompt(self, *, hidden: bool) -> str:
+        backend = ExternalAgentChatApp._control_backend_name(self)
+        tool_name = ExternalAgentChatApp._control_tool_name(self)
+        profile = getattr(self, "aircraft_profile", AircraftProfile())
+        if backend == "jev_control":
+            if getattr(getattr(self.tools, "control_runtime", None), "low_level", "direct") == "autopilot":
+                from agent_core.flight_skills import SKILL_PLANNER_PROMPT, skills_enabled
+                if skills_enabled():
+                    return SKILL_PLANNER_PROMPT
+                from agent_core.jev_autopilot_runtime import AUTOPILOT_PLANNER_PROMPT
+                return GOAL_PLANNER_PROMPT + AUTOPILOT_PLANNER_PROMPT
+            return GOAL_PLANNER_PROMPT
+        prefix = (
+            f"Return exactly one {tool_name} tool call immediately. "
+            "Do not output analysis, reasoning, explanation, acknowledgement, or prose. "
+            "Use state_context.navigation for navigation instruments; when a signal-valid field "
+            "is false or null, treat its deviation or distance as unavailable, never as captured. "
+        )
+        if backend == "reactive_policy":
+            return (
+                "You are the feedback-policy planner for an X-Plane co-pilot. "
+                + prefix
+                + f"The active aircraft profile is {profile.profile_id} and its reactive tuning is "
+                f"{profile.reactive_policy.tuning_id}. "
+                + "Build a bounded 10 Hz policy whose stages read live aircraft state locally. "
+                "The pilot's latest instruction and measured state override any inferred phase or stale SOP workflow label; "
+                "never refuse an authorized control update because the phase label appears inconsistent. "
+                "Treat the active profile in the request and the tool schema as authoritative. Explicit pilot targets "
+                "take precedence when they are within that profile; otherwise use its nominal values. Never transfer "
+                "targets, gains, deadbands, output envelopes, or slew rates from another aircraft profile. "
+                "Use schema_version 2. Define one root baseline as an eight-value vector in pitch, roll, rudder, "
+                "throttle, speedbrake, flaps, gear, parkbrake order. Use one stage when possible; each stage's "
+                "controls object contains only the constant or feedback overrides necessary for that stage, and exactly "
+                "one of duration_ticks or until; an until stage must include timeout_ticks. Use feedback laws "
+                "for state targets and stable_ticks to reject one-frame crossings. An omitted feedback bias "
+                "uses that channel's baseline value. on_complete is the same "
+                "eight-value vector; omit on_timeout when it is identical. These terminal controls must arrest "
+                "the previous trend. Feedback output is bias + kp * "
+                "(target - observed) plus optional integral and derivative terms. Axis outputs are sustained raw "
+                "control inputs, not target angles: positive logical pitch is nose-up, positive roll is right-wing-down. "
+                "Express maneuver objectives as state setpoints and use only feedback pairs allowed by the active "
+                "profile. Use measured controls as biases where appropriate, coordinate longitudinal, lateral, "
+                "directional, power, and configuration channels, and keep roll controlled during nominal straight flight. "
+                "For level-off, command a suitable attitude or vertical-state target instead of sustained forward stick. "
+                "In an until stage, every primary axis must use feedback or a neutral zero constant; never hold a "
+                "nonzero constant stick input while waiting for a state target. "
+                "Preserve the latest gear, flaps, speedbrake, and parking-brake "
+                "configuration unless the pilot explicitly asks to change it. Choose timeout_ticks from the target "
+                "distance and current trend rather than using a short fixed timeout. Omit optional feedback fields "
+                "when their defaults are sufficient. Do not emit the legacy expanded per-channel constant-law "
+                "object; coordinate all eight channels through the root baseline plus sparse stage overrides."
+            )
+        if backend == "timed_code":
+            return (
+                "You are the timed-program planner for an X-Plane co-pilot. "
+                + prefix
+                + "Use hold_for and ramp_for statements with complete eight-channel control objects. "
+                "Generate 50 ticks at 10 Hz for continuing control, or a terminal 10-50 tick program. "
+                "This program is open loop, so use the latest state and trend to coordinate every channel. "
+                + CONTROL_SEQUENCE_SEMANTICS_PROMPT
+            )
+        role = "hidden rolling" if hidden else "real-time"
+        return (
+            f"You are the {role} control planner for an X-Plane co-pilot. "
+            + prefix
+            + "Use hold and ramp segments whenever possible; use samples only when necessary. "
+            "Generate the next 50 ticks at 10 Hz. For a continuing target, set continue_after=true; "
+            "when the target is achieved, return a terminal 10-50 tick plan with continue_after=false. "
+            "The fixed integer vector order is pitch, roll, rudder, throttle, speedbrake, flaps, gear, parkbrake. "
+            "Exact ranges are pitch/roll/rudder/throttle [-100,100], speedbrake [-50,150], "
+            "flaps [0,100], and gear/parkbrake {0,1}. Coordinate all channels. "
+            + CONTROL_SEQUENCE_SEMANTICS_PROMPT
+        )
+
+    def _domain_knowledge_messages(self, purpose: str) -> list[dict[str, str]]:
+        pack = getattr(self, "domain_knowledge", None)
+        profile_id = getattr(getattr(self, "aircraft_profile", None), "profile_id", None)
+        messages = reference_messages(pack, profile_id)
+        if messages:
+            self._log_terminal("[domain_knowledge] " + json.dumps({
+                "purpose": purpose, "pack_id": pack["pack_id"], "profile_id": profile_id,
+                "topic_ids": [topic["id"] for topic in pack["topics"]],
+                "status": "provided_to_llm"}, ensure_ascii=False))
+        return messages
+
+    def _request_control_sequence(
+        self,
+        *,
+        system: str,
+        payload: dict[str, Any],
+        timeout_s: float,
+    ) -> dict[str, Any]:
+        tool_name = ExternalAgentChatApp._control_tool_name(self)
+        control_tools = [
+            item for item in ExternalAgentChatApp._tool_schemas_for_backend(self)
+            if item["function"]["name"] == tool_name
+        ]
+        if len(control_tools) != 1:
+            raise RuntimeError(f"control tool schema unavailable: {tool_name}")
+        knowledge = ExternalAgentChatApp._domain_knowledge_messages(self, "control_planner")
+        first_budget = getattr(
+            self,
+            "_control_planner_max_tokens",
+            DEFAULT_CONTROL_PLANNER_MAX_TOKENS,
+        )
+        retry_enabled = getattr(self, "_control_planner_retry_on_truncation", True)
+        is_jev = ExternalAgentChatApp._control_backend_name(self) == "jev_control"
+        from agent_core.flight_skills import skills_enabled
+        is_skill = is_jev and skills_enabled()
+        if is_skill:
+            from agent_core.flight_skills import skill_tool_schema
+            control_tools = [skill_tool_schema(allow_keep=bool(payload.get("internal_review")),
+                                               allow_defer=not payload.get("internal_review"))]
+        attempts = 2 if retry_enabled or is_jev else 1
+        started = time.monotonic()
+        deadline = started + timeout_s
+        repair = None
+        for attempt in range(attempts):
+            remaining_s = min(timeout_s, deadline - time.monotonic())
+            if remaining_s < 0.75:
+                raise RuntimeError(
+                    "control planner retry deadline exhausted"
+                )
+            retry_note = ""
+            if repair is not None:
+                retry_note = (
+                    " The previous strategy failed local protocol validation. Correct the exact "
+                    "validation_error in protocol_repair and return one complete replacement strategy. "
+                    "Preserve the original pilot goal and compatible continuous_constraints. "
+                    "Do not drop requirements just to reduce the number of decision_rules."
+                )
+            elif attempt:
+                retry_note = " Return one compact complete v2 strategy, including priorities, decision_rules and replan_when." if ExternalAgentChatApp._control_backend_name(self) == "jev_control" else (
+                    " The previous tool arguments were truncated. Retry with exactly one compact stage, "
+                    "one root baseline plus only necessary stage controls entries, vector on_complete, no "
+                    "on_timeout when identical, and no optional feedback fields."
+                )
+            if is_skill and (repair is not None or attempt):
+                retry_note = (
+                    " Return a complete compact schema_version=3 atomic skill policy. Correct protocol_repair "
+                    "when present. Preserve required skills, transitions, user targets and update semantics."
+                )
+            budget = min(
+                first_budget
+                * (CONTROL_PLANNER_TRUNCATION_RETRY_MULTIPLIER if attempt and repair is None else 1),
+                MAX_CONTROL_PLANNER_MAX_TOKENS,
+            )
+            attempt_started = time.monotonic()
+            request_payload = payload
+            if repair is not None:
+                request_payload = {**payload, "protocol_repair": repair}
+                # A repair uses fresh measurements but keeps the original task replacement identity.
+                fresh_context = self._build_state_context()
+                if is_jev:
+                    fresh_context = XPLANE_DOMAIN.filter_context(fresh_context, tuple(XPLANE_DOMAIN.context_groups), planning=True)
+                request_payload["state_context"] = _compact_control_planner_state_context(fresh_context)
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {"role": "system", "content": system + retry_note},
+                        *knowledge,
+                        {"role": "user", "content": json.dumps(request_payload, ensure_ascii=False)},
+                    ],
+                    tools=control_tools,
+                    tool_choice={"type": "function", "function": {"name": tool_name}},
+                    temperature=0.0,
+                    max_tokens=budget,
+                    timeout=remaining_s,
+                    **self._model_request_overrides(),
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"control planner request failed: {type(exc).__name__}"
+                ) from exc
+            response_received = time.monotonic()
+            request_latency_ms = int((response_received - attempt_started) * 1000.0)
+            if response_received > deadline:
+                self._log_terminal(
+                    "[control_planner_late_response] "
+                    f"attempt={attempt + 1} latency_ms={request_latency_ms} "
+                    f"overrun_ms={int((response_received - deadline) * 1000.0)}"
+                )
+            try:
+                choice = response.choices[0]
+                message = choice.message
+            except (AttributeError, IndexError, TypeError) as exc:
+                raise RuntimeError("control planner returned a malformed response") from exc
+            finish_reason = getattr(choice, "finish_reason", None)
+            reasoning = getattr(message, "reasoning_content", "") or ""
+            if reasoning:
+                self._log_terminal(
+                    f"[control_planner_reasoning_suppressed] chars={len(reasoning)}"
+                )
+            calls = getattr(message, "tool_calls", None) or []
+            try:
+                called_tool_name = calls[0].function.name if len(calls) == 1 else None
+            except (AttributeError, TypeError) as exc:
+                raise RuntimeError("control planner returned a malformed tool call") from exc
+            if len(calls) != 1 or called_tool_name != tool_name:
+                if retry_enabled and attempt + 1 < attempts and finish_reason == "length":
+                    self._log_terminal(
+                        "[control_planner_retry] reason=missing_truncated_tool_call "
+                        f"attempt={attempt + 1} finish_reason={finish_reason} budget={budget}"
+                    )
+                    continue
+                raise RuntimeError(
+                    f"control planner returned no valid {tool_name} call; "
+                    f"finish_reason={finish_reason}"
+                )
+            argument_text = getattr(calls[0].function, "arguments", None) or "{}"
+            self._log_terminal(
+                "[control_planner_response] "
+                f"attempt={attempt + 1} finish_reason={finish_reason} "
+                f"argument_chars={len(argument_text)} budget={budget} "
+                f"latency_ms={request_latency_ms}"
+            )
+            try:
+                arguments = parse_tool_arguments_object(argument_text)
+            except (json.JSONDecodeError, TypeError, ValueError) as exc:
+                error_position = getattr(exc, "pos", None)
+                truncated = _is_likely_truncated_tool_json(
+                    argument_text,
+                    exc,
+                    finish_reason,
+                )
+                if retry_enabled and attempt + 1 < attempts and truncated:
+                    self._log_terminal(
+                        "[control_planner_retry] reason=truncated_tool_json "
+                        f"attempt={attempt + 1} finish_reason={finish_reason} "
+                        f"argument_chars={len(argument_text)} json_error_pos={error_position} "
+                        f"budget={budget}"
+                    )
+                    continue
+                raise RuntimeError(
+                    "control planner returned invalid tool JSON; "
+                    f"finish_reason={finish_reason} argument_chars={len(argument_text)} "
+                    f"json_error_pos={error_position}"
+                ) from exc
+            if is_jev:
+                try:
+                    if is_skill and arguments.get("update") == "defer":
+                        from agent_core.flight_skills import validate_defer
+                        if payload.get("internal_review"):
+                            raise ValueError("defer is only valid for a user request")
+                        arguments = validate_defer(arguments)
+                    elif is_skill and arguments.get("update") == "keep":
+                        from agent_core.flight_skills import validate_keep
+                        if not payload.get("internal_review"):
+                            raise ValueError("keep is only valid for internal review")
+                        arguments = validate_keep(arguments)
+                    else:
+                        parse_jev_goal(arguments)
+                        if is_skill and not payload.get("internal_review"):
+                            from agent_core.flight_skills import bind_request_targets
+                            arguments = bind_request_targets(arguments, payload["request_reference"])
+                            validate = getattr(getattr(self.tools, "control_runtime", None), "validate_proposal", None)
+                            if callable(validate):
+                                validate(parse_jev_goal(arguments))
+                except (TypeError, ValueError) as exc:
+                    repair = {"validation_error": str(exc), "rejected_arguments": arguments}
+                    self._log_terminal("[control_planner_validation_failed] " + json.dumps(
+                        {"attempt": attempt + 1, **repair}, ensure_ascii=False))
+                    if attempt + 1 < attempts:
+                        # One bounded repair, sharing the existing two-attempt ceiling with truncation retries.
+                        self._log_terminal("[control_planner_retry] reason=invalid_jev_goal")
+                        continue
+                    raise RuntimeError(f"control planner strategy validation failed: {exc}") from exc
+            return arguments
+        raise RuntimeError("control planner retry loop exhausted")
+
+    def _jev_update_failed_reply(self, state_context: dict[str, Any], error: str) -> str:
+        read_status = getattr(self.tools, "control_status", None)
+        control = read_status() if callable(read_status) else state_context.get("control") or {}
+        task = control.get("task") or {}
+        active = control.get("active_plan") or {}
+        remains_active = bool(active) and bool(task.get("valid", True))
+        description = str(task.get("description") or active.get("objective") or "")[:160]
+        self._log_terminal("[control_update_failed] " + json.dumps({
+            "error": error, "active_plan_id": active.get("plan_id"),
+            "active_task": task, "active_objective": active.get("objective"),
+            "previous_strategy_retained": remains_active, "mode": control.get("mode"),
+        }, ensure_ascii=False))
+        if self._current_voice_lang() == "en":
+            return (f"New goal was not applied. Current strategy remains: {description}." if remains_active
+                    else "New goal was not applied; there is no active control strategy.")
+        return (f"\u65b0\u76ee\u6807\u672a\u751f\u6548\uff1b\u5f53\u524d\u4ecd\u4fdd\u7559\u539f\u7b56\u7565\uff1a{description}\u3002" if remains_active
+                else "\u65b0\u76ee\u6807\u672a\u751f\u6548\uff1b\u5f53\u524d\u6ca1\u6709\u6d3b\u52a8\u63a7\u5236\u7b56\u7565\u3002")
+
+    def _new_user_request(self, prompt: str, *, context=None, request_id=None):
+        requests = getattr(self, "_user_requests", None)
+        if requests is None:
+            self._user_requests = requests = {}
+        request_id = request_id or "request-" + uuid.uuid4().hex
+        if request_id in requests:
+            return requests[request_id]
+        context = context if context is not None else self._build_state_context()
+        latest = context.get("latest") or {}
+        control = context.get("control") or {}
+        active = control.get("active_plan") or {}
+        stage = next((s for s in active.get("stages", []) if s["id"] == control.get("skill_stage")), {})
+        heading = next((s["params"]["heading_deg"] for s in stage.get("skills", [])
+                        if s["skill"] in {"heading_hold", "ground_track"}), None)
+        request = {"request_id": request_id, "user_text": prompt, "received_at_s": time.time(),
+                   "heading_magnetic_deg": latest.get("heading_magnetic_deg"), "previous_heading_deg": heading,
+                   "previous_targets": {s["skill"]: dict(s["params"]) for s in stage.get("skills", [])}}
+        suspended = (control.get("intervention") or {}).get("suspended_task")
+        if suspended:
+            saved_plan = suspended.get("plan") or {}
+            request["suspended_reference"] = {
+                "plan_id": saved_plan.get("plan_id"), "stage_id": suspended.get("stage_id"),
+                "targets_by_stage": {s["id"]: {item["skill"]: dict(item["params"]) for item in s["skills"]}
+                                     for s in saved_plan.get("stages", [])},
+            }
+        requests[request_id] = request
+        self._log_terminal("[user_request] " + json.dumps(request, ensure_ascii=False))
+        return request
+
+    def _run_initial_control_planner(
+        self, user_prompt: str, *, interaction_decision: JevRoutingDecision | None = None, request_id=None,
+    ) -> tuple[str, str, list[str], list[str]]:
+        state_context = self._build_state_context()
+        request = ExternalAgentChatApp._new_user_request(self, user_prompt, context=state_context, request_id=request_id)
+        if "applied_reply" in request:
+            self._log_terminal("[request_duplicate] " + request["request_id"])
+            return request["applied_reply"]
+        if interaction_decision is not None:
+            state_context = interaction_decision.filter_context(state_context, planning=True)
+        backend = ExternalAgentChatApp._control_backend_name(self)
+        tool_name = ExternalAgentChatApp._control_tool_name(self)
+        system = ExternalAgentChatApp._control_planner_prompt(self, hidden=False)
+        if backend == "jev_control":
+            state_context = XPLANE_DOMAIN.filter_context(state_context, tuple(XPLANE_DOMAIN.context_groups), planning=True)
+        current_task = (state_context.get("control") or {}).get("task") or {}
+        current_generation = (
+            current_task.get("generation")
+            if current_task and bool(current_task.get("valid", True))
+            else None
+        )
+        profile_context = state_context.get("aircraft_profile")
+        if isinstance(profile_context, dict):
+            profile_context = dict(profile_context)
+            reactive_context = profile_context.get("reactive_policy")
+            profile_context["reactive_policy"] = {
+                "tuning_id": (
+                    reactive_context.get("tuning_id")
+                    if isinstance(reactive_context, dict)
+                    else None
+                )
+            }
+        previous_task = (
+            {
+                key: current_task.get(key)
+                for key in ("task_id", "description", "generation")
+                if current_task.get(key) is not None
+            }
+            if current_task
+            else None
+        )
+        payload = {
+            "request_reference": {k: v for k, v in request.items() if k != "applied_reply"},
+            "pilot_update": user_prompt,
+            "task": {
+                "description": user_prompt,
+                "replaces_generation": current_generation,
+            },
+            "previous_task": previous_task,
+            "aircraft_profile": profile_context,
+            "state_context": _compact_control_planner_state_context(state_context),
+        }
+        if backend == "jev_control":
+            payload["previous_strategy"] = (state_context.get("control") or {}).get("active_plan")
+            payload["task_update"] = interaction_decision.task_update if interaction_decision else "unspecified"
+        if interaction_decision is not None:
+            payload["context_selection"] = interaction_decision.to_dict()
+            payload["dialogue_history"] = list(interaction_decision.history)
+        try:
+            arguments = ExternalAgentChatApp._request_control_sequence(
+                self,
+                system=system,
+                payload=payload,
+                timeout_s=getattr(self, "_control_planner_timeout_s", DEFAULT_CONTROL_PLANNER_TIMEOUT_S),
+            )
+        except RuntimeError as exc:
+            self._log_terminal(
+                f"[initial_control_planner_rejected] {type(exc).__name__}: {exc}"
+            )
+            if backend == "jev_control":
+                reply = ExternalAgentChatApp._jev_update_failed_reply(self, state_context, str(exc))
+                return reply, reply[:90], [f"Tool {tool_name}: FAILED"], []
+            has_current_policy = bool(
+                (state_context.get("control") or {}).get("active_plan") or {}
+            )
+            if self._current_voice_lang() == "en":
+                reply = (
+                    "No valid new control policy was generated; the current policy is unchanged."
+                    if has_current_policy
+                    else "No valid control policy was generated, so no new command was written."
+                )
+            else:
+                reply = (
+                    "未生成有效的新控制策略；当前策略保持不变。"
+                    if has_current_policy
+                    else "未生成有效的控制策略，因此没有写入新的控制指令。"
+                )
+            return reply, reply[:90], [f"Tool {tool_name}: FAILED"], []
+        if backend == "jev_control" and arguments.get("update") == "defer":
+            reply = arguments["reason"]
+            self._log_terminal("[control_request_deferred] " + json.dumps({
+                "request_id": request["request_id"], "reason": reply, "control_changed": False,
+                "replaces_generation": current_generation}, ensure_ascii=False))
+            response = (reply, reply[:90], [f"Tool {tool_name}: DEFERRED"], [])
+            request["applied_reply"] = response
+            return response
+        replace_task = getattr(self.tools, "replace_control_task", None)
+        if callable(replace_task):
+            result = replace_task(
+                user_prompt,
+                arguments,
+                source="control_planner",
+                expected_current_generation=current_generation,
+            )
+        else:
+            # Do not clear a running task before its replacement is validated.
+            result = {
+                "ok": False,
+                "error": "atomic_task_replace_unavailable",
+            }
+        self._log_terminal(
+            "[initial_control_artifact] "
+            + json.dumps({"backend": backend, "request_id": request["request_id"], **result}, ensure_ascii=False)
+        )
+        ok = bool(result.get("ok"))
+        if not ok and backend == "jev_control":
+            reply = ExternalAgentChatApp._jev_update_failed_reply(
+                self, state_context, str(result.get("detail") or result.get("error")))
+            return reply, reply[:90], [f"Tool {tool_name}: FAILED"], []
+        mode = str(result.get("mode") or "")
+        if self._current_voice_lang() == "en":
+            if ok and backend == "jev_control":
+                reply = ("Acknowledged. Preview only; I am not controlling the aircraft."
+                         if mode == "shadow" else "Plan accepted; action execution and target arrival await feedback.")
+            elif ok and backend == "reactive_policy" and mode == "shadow":
+                reply = "Feedback policy generated. Shadow mode is active, so no command was written to the aircraft."
+            elif ok and backend == "reactive_policy":
+                reply = "Feedback policy accepted and running locally against live aircraft state."
+            elif ok and backend == "timed_code" and mode == "shadow":
+                reply = "Timed control program generated. Shadow mode is active, so no command was written to the aircraft."
+            elif ok and backend == "timed_code":
+                reply = "Timed control program accepted and running. I will continue replanning toward the target."
+            elif ok and mode == "shadow":
+                reply = "Control plan generated. Shadow mode is active, so no command was written to the aircraft."
+            elif ok:
+                reply = "Control plan accepted and running. I will continue replanning toward the target."
+            else:
+                reply = f"Control artifact was not executed: {result.get('error', 'unknown error')}."
+        else:
+            if ok and backend == "jev_control":
+                reply = ("收到。当前仅预演，不会实际操纵飞机。"
+                         if mode == "shadow" else "计划已接受；动作执行和目标到达以实际回读为准。")
+            elif ok and backend == "reactive_policy" and mode == "shadow":
+                reply = "反馈控制策略已生成；当前为影子模式，没有向飞机写入指令。"
+            elif ok and backend == "reactive_policy":
+                reply = "反馈控制策略已接受，正在根据实时飞机状态本地运行。"
+            elif ok and backend == "timed_code" and mode == "shadow":
+                reply = "定时控制程序已生成；当前为影子模式，没有向飞机写入指令。"
+            elif ok and backend == "timed_code":
+                reply = "定时控制程序已接受并开始执行，我会按需生成后续程序。"
+            elif ok and mode == "shadow":
+                reply = "控制计划已生成；当前为影子模式，没有向飞机写入指令。"
+            elif ok:
+                reply = "控制计划已接受并开始执行，我会持续续规划直到目标完成。"
+            elif str(result.get("error") or "").startswith("invalid_"):
+                reply = f"控制输出未通过协议校验：{result.get('detail', '结构或参数不合法')}。"
+            else:
+                reply = f"控制输出未执行：{result.get('error', '未知错误')}。"
+        response = (reply, reply[:90], [f"Tool {tool_name}: {'OK' if ok else 'FAILED'}"], [])
+        if ok:
+            request["applied_reply"] = response
+            request["applied_result"] = result
+        return response
+
+    def _run_hidden_control_replan(self, event: ControlSequenceRuntimeEvent, task_generation: int) -> None:
+        replan_ok = False
+        try:
+            if ExternalAgentChatApp._control_backend_name(self) == "reactive_policy":
+                self._log_terminal("[control_replan_discarded] reactive policy runs without hidden replanning")
+                return
+            state_context = self._build_state_context()
+            active = (state_context.get("control") or {}).get("active_plan") or {}
+            interaction_decision = None
+            if ExternalAgentChatApp._control_backend_name(self) == "jev_control":
+                # This is already an internal review request, not a new user intent to classify.
+                state_context = XPLANE_DOMAIN.filter_context(
+                    state_context, tuple(XPLANE_DOMAIN.context_groups), planning=True)
+            elif getattr(self, "jev_router", None) is not None:
+                interaction_decision = self.jev_router.route(
+                    "Review the active long-term strategy. Trigger: " + event.reason,
+                    state_context, self.state.history,
+                )
+                self._log_terminal("[jev_context_selection] " + json.dumps(interaction_decision.to_dict(), ensure_ascii=False))
+                state_context = interaction_decision.filter_context(state_context, planning=True)
+            predecessor_plan_id = str(event.plan_id or active.get("plan_id") or "")
+            stage_revision = (state_context.get("control") or {}).get("stage_revision")
+            system = ExternalAgentChatApp._control_planner_prompt(self, hidden=True)
+            payload = {
+                "task": (state_context.get("control") or {}).get("task"),
+                "previous_plan": active,
+                "aircraft_profile": state_context.get("aircraft_profile"),
+                "state_context": _compact_control_planner_state_context(state_context),
+            }
+            if ExternalAgentChatApp._control_backend_name(self) == "jev_control":
+                payload.pop("previous_plan", None)
+                payload["previous_strategy"] = active
+                payload["task_update"] = "review_progress"
+                payload["internal_review"] = True
+                payload["dialogue_history"] = [{**m, "instruction_status": "already_applied_context_only"}
+                                               for m in self.state.history[-8:]]
+                payload["applied_user_targets"] = active.get("user_targets", [])
+                payload["request_id"] = active.get("request_id")
+                payload["review_request"] = {"reason": event.reason, "details": event.details}
+                payload["state_context"] = _compact_control_planner_state_context(
+                    XPLANE_DOMAIN.filter_context(state_context, tuple(XPLANE_DOMAIN.context_groups), planning=True))
+            if interaction_decision is not None:
+                payload["context_selection"] = interaction_decision.to_dict()
+                payload["dialogue_history"] = list(interaction_decision.history)
+            arguments = ExternalAgentChatApp._request_control_sequence(
+                self,
+                system=system,
+                payload=payload,
+                timeout_s=(getattr(self, "_control_planner_timeout_s", DEFAULT_CONTROL_PLANNER_TIMEOUT_S)
+                           if ExternalAgentChatApp._control_backend_name(self) == "jev_control"
+                           else getattr(self, "_control_replan_timeout_s", 1.2)),
+            )
+            current_authorization = self.tools.control_runtime.current_task()
+            current_status = self.tools.control_status()
+            current_active = (current_status.get("active_plan") or {}).get("plan_id")
+            if (
+                current_authorization is None
+                or current_authorization.generation != task_generation
+                or current_active != predecessor_plan_id
+                or stage_revision is not None and current_status.get("stage_revision") != stage_revision
+            ):
+                self._log_terminal(
+                    "[control_replan_discarded] "
+                    + json.dumps(
+                        {
+                            "reason": "task_or_plan_changed_during_request",
+                            "event_plan_id": predecessor_plan_id,
+                            "active_plan_id": current_active,
+                            "request_generation": task_generation,
+                            "current_generation": None if current_authorization is None else current_authorization.generation,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return
+            result = ExternalAgentChatApp._submit_control_artifact(
+                self,
+                arguments,
+                expected_task_generation=task_generation,
+                predecessor_plan_id=predecessor_plan_id or None,
+                replace_active=True,
+                **({"expected_stage_revision": stage_revision} if stage_revision is not None else {}),
+            )
+            tag = "control_replan_discarded" if result.get("error") in {
+                "stale_task_generation",
+                "stale_predecessor_plan",
+                "stale_stage_revision",
+            } else "control_replan_result"
+            self._log_terminal(f"[{tag}] " + json.dumps(result, ensure_ascii=False))
+            replan_ok = bool(result.get("ok"))
+            if result.get("disposition") == "kept":
+                self._control_replan_seen.discard((str(event.task_id), str(event.plan_id or ""), event.reason))
+        except Exception as exc:
+            self._log_terminal(f"[control_replan_error] {type(exc).__name__}: {exc}")
+        finally:
+            if ExternalAgentChatApp._control_backend_name(self) == "jev_control" and not replan_ok:
+                self._control_replan_seen.discard((str(event.task_id), str(event.plan_id or ""), event.reason))
+                self.tools.control_runtime.replan_failed(event.plan_id)
+            with self._control_replan_lock:
+                self._control_replan_inflight = False
+
+    def _exception_control_available(self, event):
+        if ((event.semantic_context or {}).get("decision") or {}).get("choice") == "communicate":
+            return False
+        context = (event.semantic_context or {}).get("context") or {}
+        runtime = getattr(self.tools, "control_runtime", None)
+        return (getattr(runtime, "supports_skill_policy", False)
+                and bool((context.get("control") or {}).get("active_plan"))
+                and os.getenv("JEV_EXCEPTION_CONTROL", "1").strip().lower() in {"1", "true", "yes", "on"})
+
+    def _request_exception_assessment(self, event):
+        context = self._build_state_context()
+        reference = execution_reference(context)
+        messages = [
+            {"role": "system", "content": exception_prompt() + "\n" + XPLANE_DOMAIN.description + (
+                " Respond in English." if self._current_voice_lang() == "en" else " Respond in Chinese.")},
+            *ExternalAgentChatApp._domain_knowledge_messages(self, "exception_assessment"),
+            {"role": "user", "content": json.dumps({
+                "historical_trigger": {key: event.semantic_context.get(key) for key in
+                                       ("timestamp_s", "decision", "previous_notification", "previous_observation")},
+                "previous_spoken_alert": getattr(self, "_last_proactive_reply", None),
+                "initial_response_result": event.semantic_context.get("initial_response"),
+                "current_context": context}, ensure_ascii=False)},
+        ]
+        self._log_terminal("[exception_assessment_request] " + json.dumps({
+            "timestamp_s": time.time(), "reference": reference, "context": context}, ensure_ascii=False))
+        started = time.monotonic()
+        response = self.client.chat.completions.create(
+            model=self.model, messages=messages, temperature=0.1,
+            max_tokens=DEFAULT_CONTROL_PLANNER_MAX_TOKENS, timeout=DEFAULT_CONTROL_PLANNER_TIMEOUT_S,
+            tools=[exception_tool_schema()], tool_choice={"type": "function", "function": {"name": EXCEPTION_TOOL}},
+            **self._model_request_overrides())
+        calls = response.choices[0].message.tool_calls or []
+        if len(calls) != 1 or calls[0].function.name != EXCEPTION_TOOL:
+            raise ValueError("exception assessment returned no valid tool call")
+        assessment = parse_exception_response(parse_tool_arguments_object(calls[0].function.arguments))
+        self._log_terminal("[exception_assessment] " + json.dumps({
+            "timestamp_s": time.time(), "latency_ms": round((time.monotonic() - started) * 1000, 1),
+            "reference": reference, "assessment": assessment}, ensure_ascii=False))
+        return assessment, reference
+
+    def _apply_exception_assessment(self, assessment, reference):
+        if assessment["action"] != "intervene":
+            return None
+        result = self.tools.control_runtime.interrupt(parse_jev_goal(assessment["policy"]),
+            reason=assessment["reason"], evidence=assessment["evidence"], **reference)
+        self._log_terminal("[exception_intervention_result] " + json.dumps({
+            "timestamp_s": time.time(), **result}, ensure_ascii=False))
+        return result
+
+    def _build_proactive_messages(self, event: ProactiveEvent, *, context=None) -> list[dict[str, str]]:
+        if event.semantic_context is not None:
+            return [
+                {"role": "system", "content": (
+                    "Decide whether speaking NOW helps the partner. You may call speak_to_user once, "
+                    "or return silently without a tool call. A watchdog referral is not an instruction to speak. "
+                    "Consider the task, latest observations, previous notice and any standing supervision brief "
+                    "(later amendments override earlier conflicting instructions). Honor explicit requests for "
+                    "milestones, tolerances and duration. Distinguish approaching from maintaining a goal, "
+                    "a developing deviation from one already being corrected. Use the timestamps; if evidence "
+                    "does not cover the requested duration, don't claim that it does. Routine unrequested "
+                    "progress, expected transitions and repeated issues need no announcement. "
+                    "Read recent_dialogue and communication.last_reply: ordinary answers count as "
+                    "notices too. Do not repeat an answer just delivered to the user. Reuse the same "
+                    "communication topic only for the SAME affected quantity/capability and issue. "
+                    "An airspeed problem, altitude capture problem and loss of attitude control are "
+                    "different issues, not one task-wide topic. Reuse does not mean forcing every "
+                    "new concern into the previous topic. "
+                    "A numerical update, continuing correction or mild fluctuation is repeat, not escalation. "
+                    "Escalation requires substantially changed urgency or a different necessary action. "
+                    "Resolved means the underlying issue is resolved, not just starting to improve. "
+                    "Use improving while recovery is underway or the desired condition is not yet met; "
+                    "resolved must have routine urgency, not an active warning. "
+                    "Before advising, compare the latest measured state against the desired end state "
+                    "and ask whether current motion is toward or away from it. An earlier direction "
+                    "of travel is not a permanent goal; returning toward a target is not automatically "
+                    "a failure. Never advise movement away from the desired state simply to undo a "
+                    "recent reversal. If unsure, describe the deviation rather than inventing an action. "
+                    "goal_comparisons is computed from the user's extracted targets and current "
+                    "measurements. Copy every id/relation into goal_checks before speaking, and ensure "
+                    "the message agrees with those relations. above means the current number is larger, "
+                    "not below; movement toward a lower target is not automatically an error. "
+                    "Do not reinterpret an equal target as 'at least'. These are numeric comparisons, "
+                    "not evidence of a stable hold, a completed procedure or a diagnosis. "
+                    "Configured profile limits describe this agent's operating envelope, not certified "
+                    "aircraft limits. Do not present them as physical maxima or a flight manual. "
+                    "Do not list normal readings, invent control success, or output a long analysis. "
+                    "Speak in one or two short sentences about the most important issue, not a stream "
+                    "of instrument readings. Keep tool evidence to one brief sentence. "
+                    "For a fault, name the observed indications and give one immediate recommended "
+                    "response if warranted. For supervision, relate the measured behavior to the user's goal. "
+                    "A model observation is supplementary; prefer measured evidence if they disagree. "
+                    "Distinguish a suspected cause from a confirmed indication. Do not invent checklist values, "
+                    "diagnose a fault from absent sensors, or claim any recommendation has been executed. "
+                    "If the active strategy is no longer appropriate, say so; request pilot action rather than "
+                    "silently promising an automatic emergency procedure. No control changes are available in this call. "
+                    + XPLANE_DOMAIN.description + (
+                    " Respond in English." if self._current_voice_lang() == "en" else " Respond in Chinese."))},
+                {"role": "user", "content": json.dumps({
+                    "request": "Choose whether to call the speech tool or stay silent.",
+                    "previous_spoken_alert": getattr(self, "_last_proactive_reply", None),
+                    "latest_context": context if context is not None else self._proactive_context(),
+                    "decision": event.semantic_context.get("decision"),
+                    "task_attention": event.semantic_context.get("task_attention"),
+                    "observed_urgency": event.semantic_context.get("urgency", "routine"),
+                    "previous_observation": event.semantic_context.get("previous_observation"),
+                    "initial_response": event.semantic_context.get("initial_response")}, ensure_ascii=False)},
+            ]
         system = (
             "你是 X-Plane 11 的副驾驶助手。\n"
             "你收到了一条监测系统主动触发的异常事件。\n"
@@ -876,39 +1952,6 @@ class ExternalAgentChatApp:
             {"role": "system", "content": "proactive_event=" + json.dumps(payload, ensure_ascii=False)},
             {"role": "user", "content": "请生成主动座舱告警，并给出一条可执行建议。"},
         ]
-
-    @staticmethod
-    def _clamp(value: float, lo: float, hi: float) -> float:
-        return max(lo, min(hi, value))
-
-    def _build_proactive_action_plan(self, event: ProactiveEvent) -> ActionPlan | None:
-        metrics = event.key_metrics or {}
-        vvi = float(metrics.get("vertical_speed_fpm") or 0.0)
-        roll = float(metrics.get("roll_deg") or 0.0)
-        actions: list[Action] = []
-
-        if event.event_type == "stall_risk":
-            actions.append(Action(type=ActionType.SET_THROTTLE, value=0.9, reason="proactive_stall_recovery"))
-            actions.append(Action(type=ActionType.SET_PITCH_CMD, value=-0.12, reason="proactive_stall_recovery"))
-        elif event.event_type == "overspeed_risk":
-            actions.append(Action(type=ActionType.SET_THROTTLE, value=0.2, reason="proactive_overspeed_recovery"))
-            actions.append(Action(type=ActionType.SET_SPEEDBRAKE, value=0.5, reason="proactive_overspeed_recovery"))
-        elif event.event_type == "unstable_approach":
-            if abs(roll) > 20.0:
-                roll_cmd = self._clamp(-roll / 45.0, -0.35, 0.35)
-                actions.append(Action(type=ActionType.SET_ROLL_CMD, value=roll_cmd, reason="proactive_stabilize_roll"))
-            if abs(vvi) > 1400.0:
-                pitch_cmd = -0.10 if vvi > 0 else 0.12
-                actions.append(Action(type=ActionType.SET_PITCH_CMD, value=pitch_cmd, reason="proactive_stabilize_vvi"))
-        elif event.event_type == "runway_excursion_risk":
-            actions.append(Action(type=ActionType.SET_THROTTLE, value=0.0, reason="proactive_runway_excursion"))
-            actions.append(Action(type=ActionType.SET_RUDDER_CMD, value=0.0, reason="proactive_runway_excursion"))
-        else:
-            return None
-
-        if not actions:
-            return None
-        return ActionPlan(requested_by="proactive_watchdog", mode=ControlMode.ASSISTED, actions=actions)
 
     @staticmethod
     def _format_proactive_exec_summary(exec_result: dict[str, Any] | None) -> str:
@@ -1027,56 +2070,238 @@ class ExternalAgentChatApp:
                 event = self.proactive_events.get(timeout=0.5)
             except queue.Empty:
                 continue
+            reviewed = delivery_scheduled = False
             try:
+                request_started = time.monotonic()
+                if event.semantic_context is not None and not self._current_speech_event(event):
+                    reviewed = True
+                    self._log_terminal("[proactive_suppressed] superseded_supervision")
+                    continue
+                if event.semantic_context is not None and (
+                        getattr(self, "_voice_ptt_pressed", False) or getattr(self, "fast_inflight", False)
+                        or getattr(self, "llm_inflight", False)):
+                    continue
                 self.proactive_inflight = True
-                proactive_plan = self._build_proactive_action_plan(event)
+                communication_revision = self.communication.snapshot(self.supervision.snapshot()["revision"])["revision"]
                 proactive_exec: dict[str, Any] | None = None
-                if proactive_plan is not None:
-                    proactive_exec = self.tools.execute_plan(proactive_plan)
-                    self._log_terminal("[proactive_exec] " + json.dumps(proactive_exec, ensure_ascii=False))
-
-                messages = self._build_proactive_messages(event)
-                if proactive_exec is not None:
-                    messages.append(
-                        {
-                            "role": "system",
-                            "content": "proactive_exec=" + json.dumps(proactive_exec, ensure_ascii=False),
-                        }
-                    )
-                response = self.client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    temperature=0.2,
-                    max_tokens=240,
-                )
-                content = response.choices[0].message.content or ""
-                reply, overlay = parse_agent_payload(content)
-                if self._looks_english(reply):
+                exception_mode = event.semantic_context is not None and self._exception_control_available(event)
+                reference = None
+                if exception_mode:
+                    payload, reference = self._request_exception_assessment(event)
+                else:
+                    semantic = event.semantic_context is not None
+                    if semantic:
+                        payload = self._request_proactive_speech(event)
+                    else:
+                        response = self.client.chat.completions.create(
+                            model=self.model, messages=self._build_proactive_messages(event),
+                            temperature=0.2, max_tokens=320, timeout=self._chat_timeout_s,
+                            **self._model_request_overrides())
+                        content = response.choices[0].message.content or ""
+                if event.semantic_context is not None:
+                    if not exception_mode and communication_revision != self.communication.snapshot(
+                            self.supervision.snapshot()["revision"])["revision"]:
+                        reviewed = True
+                        self._log_terminal("[proactive_suppressed] newer_communication")
+                        continue
+                    if not self._current_speech_event(event):
+                        reviewed = True
+                        self._log_terminal("[proactive_suppressed] superseded_supervision")
+                        continue
+                    if exception_mode and reference != execution_reference({"control": self.tools.control_runtime.status()}):
+                        self._log_terminal("[proactive_suppressed] stale_exception_result")
+                        continue
+                    reply, overlay = payload.get("reply", ""), payload.get("overlay", "")
+                    if (payload.get("notify") is not True or not isinstance(reply, str) or not reply.strip()
+                            or not isinstance(overlay, str)):
+                        reviewed = payload.get("notify") is False
+                        self._log_terminal("[proactive_suppressed] no_new_actionable_issue")
+                        continue
+                    if (getattr(self, "_voice_ptt_pressed", False)
+                            or getattr(self, "_last_voice_input_started", 0) > request_started
+                            or getattr(self, "fast_inflight", False) or getattr(self, "llm_inflight", False)):
+                        self._log_terminal("[proactive_suppressed] user_turn_has_priority")
+                        continue
+                    if exception_mode:
+                        proactive_exec = self._apply_exception_assessment(payload, reference)
+                        self._log_terminal("[initial_response_refinement] " + json.dumps({
+                            "initial_response": event.semantic_context.get("initial_response"),
+                            "action": payload["action"], "reference": reference,
+                            "result": proactive_exec, "timestamp_s": time.time()}, ensure_ascii=False))
+                        if proactive_exec is not None:
+                            en = self._current_voice_lang() == "en"
+                            if proactive_exec.get("error", "").startswith("stale_"):
+                                self._log_terminal("[proactive_suppressed] stale_exception_result")
+                                continue
+                            if not proactive_exec.get("ok"):
+                                reply += (" Automatic intervention was not applied; take manual control." if en else
+                                          " 自动处置未生效，请人工接管。")
+                            elif proactive_exec.get("mode") != "active":
+                                reply += (" Preview only; no aircraft commands were written." if en else
+                                          " 当前仅为预演，没有写入飞机操控。")
+                            else:
+                                reply += (" Original task suspended; intervention plan accepted." if en else
+                                          " 已暂停原任务并提交处置计划。")
+                    self._log_terminal("[proactive_assessment] " + json.dumps({
+                        "event_timestamp_s": event.semantic_context.get("timestamp_s"),
+                        "assessment_timestamp_s": time.time(), "notify": True,
+                        "reply": reply, "overlay": overlay,
+                        "evidence": payload.get("evidence"),
+                        "topic": payload.get("topic"), "change": payload.get("change"),
+                        "urgency": payload.get("urgency"), "goal_checks": payload.get("goal_checks"),
+                        "control_changed": bool(proactive_exec and proactive_exec.get("ok")
+                                                and proactive_exec.get("mode") == "active"),
+                        "intervention_result": proactive_exec,
+                    }, ensure_ascii=False))
+                else:
+                    reply, overlay = parse_agent_payload(content)
+                if event.semantic_context is None and self._looks_english(reply):
                     reply, overlay = self._fallback_cn_proactive_reply(event)
-                reply_cn, reply_en, overlay = self._build_proactive_bilingual_reply(event, proactive_exec)
-                reply = reply_cn + "\n" + reply_en
-                self._send_overlay_to_plugin(overlay)
+                if event.semantic_context is None:
+                    reply_cn, reply_en, overlay = self._build_proactive_bilingual_reply(event, proactive_exec)
+                    reply = reply_cn + "\n" + reply_en
                 self.last_llm_ok_at = time.time()
                 self.last_llm_error = None
-                self.root.after(0, lambda: self._append_chat("Agent", reply))
-                self.root.after(0, lambda: self._set_status(f"主动告警：{overlay}"))
-                voice_alert = self._build_proactive_voice_alert(event, proactive_exec, lang=self._current_voice_lang())
-                self.root.after(0, lambda text=voice_alert: self._speak_backend_result(text))
-                self._log_terminal(f"[proactive_reply] {reply}")
+                voice_alert = (reply if event.semantic_context is not None else
+                               self._build_proactive_voice_alert(event, proactive_exec, lang=self._current_voice_lang()))
+                origin = "exception_review" if exception_mode else ("speak_to_user" if event.semantic_context is not None else "legacy_alert")
+                topic = payload.get("topic") if event.semantic_context is not None else None
+                change = payload.get("change", "new") if event.semantic_context is not None else "new"
+                urgency = payload.get("urgency", "caution") if event.semantic_context is not None else "caution"
+                def deliver(e=event, text=reply, display=overlay, voice=voice_alert, source=origin,
+                            started=request_started, subject=topic, update=change, priority=urgency,
+                            revision=communication_revision):
+                    sent = False
+                    current = e.semantic_context is None or self._current_speech_event(e)
+                    if source == "speak_to_user":
+                        current = current and revision == self.communication.snapshot(
+                            self.supervision.snapshot()["revision"])["revision"]
+                    handled = not current
+                    try:
+                        if e.semantic_context is None or (current and not (getattr(self, "_voice_ptt_pressed", False)
+                                or getattr(self, "_last_voice_input_started", 0) > started
+                                or getattr(self, "llm_inflight", False) or getattr(self, "fast_inflight", False))):
+                            sent = self._deliver_proactive_speech(text, display, started, source=source,
+                                                                 voice_text=voice, topic=subject, change=update,
+                                                                 urgency=priority)
+                            handled = True
+                            if sent and e.semantic_context is not None:
+                                e.semantic_context["spoken_message"] = text
+                    finally:
+                        if e.semantic_context is not None:
+                            self.proactive_watchdog.complete_notification(e.semantic_context, notified=sent, reviewed=handled and not sent)
+                self.root.after(0, deliver)
+                delivery_scheduled = True
             except Exception as exc:
                 err = f"{type(exc).__name__}: {exc}"
                 self.last_llm_error = err
                 self._log_terminal(f"[proactive_error] {err}")
             finally:
+                if event.semantic_context is not None and not delivery_scheduled:
+                    self.proactive_watchdog.complete_notification(
+                        event.semantic_context, notified=False, reviewed=reviewed)
                 self.proactive_inflight = False
                 self.proactive_events.task_done()
+
+    def _request_proactive_speech(self, event):
+        context = self._proactive_context()
+        comparisons = context.get("goal_comparisons", [])
+        messages = self._build_proactive_messages(event, context=context)
+        for attempt in range(2):
+            response = self.client.chat.completions.create(
+                model=self.model, messages=messages, temperature=0.1, max_tokens=512,
+                timeout=self._chat_timeout_s, tools=[SPEAK_SCHEMA], tool_choice="auto",
+                **self._model_request_overrides())
+            try:
+                payload = read_speech_choice(response.choices[0], goal_comparisons=comparisons,
+                                             minimum_urgency=event.semantic_context.get("urgency", "routine"))
+                if payload.get("notify") and comparisons:
+                    check = check_speech_grounding(self.jev_router.client, payload, context)["answers"]["consistency"]
+                    self._log_terminal("[proactive_grounding_check] " + json.dumps(check, ensure_ascii=False))
+                    if check["choice"] != "accept":
+                        raise ValueError("message or advice contradicts computed target relations or recovery status")
+                return payload
+            except ValueError as exc:
+                self._log_terminal("[proactive_validation_failed] " + json.dumps({
+                    "attempt": attempt + 1, "error": str(exc), "goal_comparisons": comparisons}, ensure_ascii=False))
+                if attempt or response.choices[0].finish_reason != "tool_calls":
+                    raise
+                messages.append({"role": "user", "content": (
+                    "Your previous tool candidate was rejected: " + str(exc) +
+                    ". Correct it using the supplied measurements and urgency, or remain silent. "
+                    "Never emit advice contradicting goal_comparisons.")})
+
+    def _bind_monitoring_targets(self, brief):
+        fields = {name: description for name, description in XPLANE_DOMAIN.readout_fields.items()
+                  if name != "flight_state"}
+        messages = [
+            {"role": "system", "content": (
+                "Extract only explicit numeric monitoring targets from the ordered supervision instructions. "
+                "Later conflicting instructions override earlier ones; compatible constraints remain. "
+                "Use equal for reaching and maintaining a value, minimum/maximum only for explicit bounds. "
+                "Extract the desired end state, not intermediate transition values, physical limits, "
+                "a generic recommended speed or values from observed state. Do not invent tolerances: "
+                "use null if not specified. Convert stated units to the field units when unambiguous. "
+                "Return an empty list for nonnumeric or ambiguous goals. This grants no control authority. "
+                + XPLANE_DOMAIN.description)},
+            {"role": "user", "content": json.dumps({"supervision": brief, "fields": fields}, ensure_ascii=False)},
+        ]
+        response = self.client.chat.completions.create(
+            model=self.model, messages=messages, temperature=0, max_tokens=512,
+            timeout=self._chat_timeout_s, tools=[target_tool_schema(fields)],
+            tool_choice={"type": "function", "function": {"name": TARGET_TOOL}},
+            **self._model_request_overrides())
+        choice = response.choices[0]
+        calls = choice.message.tool_calls or []
+        if choice.finish_reason != "tool_calls" or len(calls) != 1 or calls[0].function.name != TARGET_TOOL:
+            raise ValueError("monitoring target extraction returned no complete tool call")
+        targets = parse_targets(parse_tool_arguments_object(calls[0].function.arguments), fields)
+        accepted = self.supervision.bind_targets(brief["revision"], targets)
+        self._log_terminal("[supervision_targets] " + json.dumps({
+            "revision": brief["revision"], "accepted": accepted, "targets": targets}, ensure_ascii=False))
+
+    def _handle_supervision(self, decision, text):
+        en = self._current_voice_lang() == "en"
+        if decision.route == "end_supervision":
+            brief = self.supervision.change()
+            reply = "Goal monitoring ended; anomaly monitoring remains on." if en else "已停止该目标的提醒，异常监测仍在运行。"
+        else:
+            if decision.route == "handover_and_supervise" and self.tools.control_runtime.current_task() is not None:
+                self.tools.control_runtime.request_cancel(source="handover_and_supervise")
+            brief = self.supervision.change(text, amend=decision.task_update != "replace_goal")
+            reply = "Monitoring instructions noted." if en else "已记下监督要求，需要时我会提醒你。"
+            try:
+                self._bind_monitoring_targets(brief)
+            except Exception as exc:
+                self._log_terminal(f"[supervision_targets_error] {type(exc).__name__}: {exc}")
+                reply += (" Numeric goal checking is unavailable; monitoring uses your original instructions."
+                          if en else " 数值目标暂未解析成功，将依据原指令进行监督。")
+            brief = self.supervision.snapshot()
+        self._log_terminal("[supervision_updated] " + json.dumps(brief, ensure_ascii=False))
+        return FastPathDecision(True, decision.route, reply, reply)
+
+    def _proactive_context(self):
+        ctx = XPLANE_DOMAIN.filter_context(self._build_state_context(), tuple(XPLANE_DOMAIN.context_groups), planning=True)
+        observer = getattr(self, "partner_observer", None)
+        if observer is not None:
+            facts = observer.latest_interpretation()
+            if facts:
+                ctx["partner_interpretation"] = facts
+        last = getattr(self, "_last_proactive_reply", None)
+        if last:
+            ctx["last_message_to_partner"] = last
+        ctx["communication"] = self.communication.snapshot(self.supervision.snapshot()["revision"])
+        ctx["recent_dialogue"] = list(self.state.history[-RECENT_DIALOGUE_MESSAGES:])
+        return ctx
 
     def _build_state_context(self) -> dict[str, Any]:
         # 兼容无样本场景，确保提示词始终有稳定结构
         latest = self.monitor.get_latest()
         if latest is None:
-            return {
+            return self.tools.planning_context({
                 "available": False,
+                "supervision": self.supervision.snapshot(),
+                "goal_comparisons": self.supervision.comparisons(None),
                 "error": self.monitor.get_last_error() or "no_samples",
                 "phase": "unavailable",
                 "confidence": 0.0,
@@ -1085,18 +2310,27 @@ class ExternalAgentChatApp:
                 "latest": None,
                 "trend_10s": None,
                 "trend_30s": None,
-            }
+                "summary": None,
+                "navigation": None,
+                "control": self.tools.control_status(),
+                "aircraft_profile": self.aircraft_profile.to_dict(),
+            })
 
-        win10 = self.monitor.get_window(10.0)
-        win30 = self.monitor.get_window(30.0)
+        win10 = self.monitor.get_window_sampled(10.0, max_hz=2.0)
+        win30 = self.monitor.get_window_sampled(30.0, max_hz=2.0)
         situation = self.situation_engine.infer(latest, win10, win30)
         context = {
             "available": True,
+            "supervision": self.supervision.snapshot(),
             "error": self.monitor.get_last_error(),
             **situation.to_prompt_dict(),
         }
         context["workflow"] = self.workflow_engine.infer_report(situation, latest).to_prompt_dict()
-        return context
+        context["control"] = self.tools.control_status()
+        context["aircraft_profile"] = self.aircraft_profile.to_dict()
+        context["summary"] = self.tools.state_summary.read()
+        context["goal_comparisons"] = self.supervision.comparisons(context.get("latest"))
+        return compact_model_context(self.tools.planning_context(context))
 
     def _update_workflow_bar(self, workflow: dict[str, Any] | None) -> None:
         if self.workflow_stage_var is None or self.workflow_step_var is None or self.workflow_next_var is None:
@@ -1121,32 +2355,84 @@ class ExternalAgentChatApp:
                 "delta": dict(self._strategy_delta),
             }
 
-    def _build_messages(self, user_prompt: str, *, fast_decision: FastPathDecision | None = None) -> list[dict[str, Any]]:
+    def _build_messages(
+        self, user_prompt: str, *, fast_decision: FastPathDecision | None = None,
+        interaction_decision: JevRoutingDecision | None = None,
+    ) -> list[dict[str, Any]]:
         # 构建首轮消息：系统约束 + 状态上下文 + 历史对话 + 当前输入
         state_context = self._build_state_context()
+        if interaction_decision is not None:
+            state_context = interaction_decision.filter_context(state_context)
         lang = self._current_voice_lang()
+        backend = ExternalAgentChatApp._control_backend_name(self)
+        tool_name = ExternalAgentChatApp._control_tool_name(self)
+        if backend == "jev_control":
+            control_contract = (
+                f"Submit {tool_name} with a schema_version=2 LONG-TERM strategy: objective, ordered "
+                "priorities, conditional decision_rules (id/when/intent), targets, guidance, "
+                "replan_when, completion_criteria, review_after_s, stop_when_complete and configuration_options. "
+                "Jev independently selects a tactical intent, then joint controls using refreshed observations. "
+                "Specify continuing direction and tradeoffs, not only setpoints or a rigid stage sequence. "
+                "You do not emit PID gains or precomputed controls.\n"
+            )
+            from agent_core.flight_skills import SKILL_PLANNER_PROMPT, skills_enabled
+            if skills_enabled():
+                control_contract = SKILL_PLANNER_PROMPT.replace(
+                    "Output only the tool call.", "Use the tool for control; user-facing replies follow the dialogue contract.")
+        elif backend == "reactive_policy":
+            control_contract = (
+                f"You may read aircraft state and submit a bounded feedback policy with {tool_name}.\n"
+                "The local runtime reads live state on every tick, evaluates all eight channels in parallel, "
+                "and advances stages on stable conditions or timeout.\n"
+                "Use feedback laws for state targets and complete terminal vectors. Do not call a control tool "
+                "without an authorized task.\n"
+            )
+        elif backend == "timed_code":
+            control_contract = (
+                f"You may submit only {tool_name} for control and only within state_context.control.task.\n"
+                "Use complete eight-channel hold_for/ramp_for statements. This backend remains open loop and "
+                "uses rolling continuation for unfinished tasks.\n"
+            )
+        else:
+            control_contract = (
+                f"You may submit only {tool_name} for control and only within state_context.control.task.\n"
+                "A normal plan has 50 ticks at 10 Hz in pitch, roll, rudder, throttle, speedbrake, flaps, "
+                "gear, parkbrake order. Coordinate all channels and use rolling continuation when needed.\n"
+            )
         system = (
             "You are an aviation co-pilot assistant for X-Plane 11.\n"
-            "You can use tools to read or control aircraft state.\n"
-            "Always call get_flight_state first before control tools when safety context is unclear.\n"
-            + self._build_sop_prompt_section()
+            + control_contract
+            + "Infer appropriate actions from the latest state, recent trend, active artifact, pilot task, "
+            "and aviation knowledge.\n"
+            "Use state_context.navigation for navigation instruments. If signal validity is false or "
+            "unknown, report the indication unavailable; never interpret a raw zero deviation as capture.\n"
+            "When there is no authorized task, provide advice or ask for explicit pilot authorization instead of calling control tools.\n"
+            + (self._build_sop_prompt_section() if interaction_decision is None
+               or interaction_decision.source != "jev" or "workflow" in interaction_decision.context_groups else "")
             + (
                 "Respond in English. Keep wording concise, operational, and directly usable by the pilot.\n"
                 if lang == "en"
                 else "使用中文回复。措辞简洁、专业、面向座舱操作。\n"
             )
             + (
-                "For target attitude request (e.g., pitch angle in degrees), use set_target_pitch_deg.\n"
-                "For target heading request (e.g., turn west/east/north/south or heading number), use turn_to_heading.\n"
-                "set_pitch_cmd/set_roll_cmd/set_rudder_cmd are raw control-input tools, not target-setting tools.\n"
-                "After all needed tools are done, return JSON only with exactly two fields:\n"
-                "reply: detailed response for external chat UI.\n"
-                "overlay: one short sentence (max 90 chars) for in-sim overlay.\n"
+                "state_context.summary contains a 'token' field with recent flight trends:\n"
+                "  [TREND 10s alt↑150ft(+900fpm) ias↓4kt ...] = recent 10s changes and rates.\n"
+                "  [JUMP ias -12@9.0s] = sudden anomaly (airspeed drop, pitch excursion, etc.).\n"
+                "Use this to understand recent dynamics and respond to changes the pilot may not have mentioned.\n"
+                "If [JUMP ...] is present, proactively alert the pilot about the anomaly and recommend corrective action.\n\n"
+                "The runtime validates the selected control protocol and reports X-Plane write failures.\n"
+                "Do not output analysis, reasoning, preambles, or Markdown.\n"
+                "After all needed tools are done, return one complete JSON object with exactly two fields:\n"
+                "reply: at most two short operational sentences (max 120 Chinese characters or 240 English characters).\n"
+                "overlay: one short sentence (max 90 characters) for the in-sim overlay.\n"
+                "Finish the JSON before adding any optional detail; never emit partial JSON.\n"
                 "When giving advice, use this format: action + one-sentence reason.\n"
                 "Never suggest takeoff actions when phase is not ground_hold or takeoff_roll."
             )
         )
         msgs: list[dict[str, Any]] = [{"role": "system", "content": system}]
+        if interaction_decision is not None:
+            msgs.append({"role": "system", "content": "semantic_routing=" + json.dumps(interaction_decision.to_dict(), ensure_ascii=False)})
         if fast_decision is not None:
             msgs.append(
                 {
@@ -1166,7 +2452,20 @@ class ExternalAgentChatApp:
             )
         msgs.append({"role": "system", "content": "state_context=" + json.dumps(state_context, ensure_ascii=False)})
         msgs.append({"role": "system", "content": "strategy_context=" + json.dumps(self._build_strategy_context(), ensure_ascii=False)})
-        msgs.extend(self.state.history[-20:])
+        if getattr(self, "jev_router", None) is not None:
+            domain = self.jev_router.domain
+            msgs[0]["content"] = INTERACTION_PROMPT + (
+                " This is the reply path; answer from provided observations without control tool calls."
+                " Distinguish plan_accepted, action_executed and skill_feedback.target_reached."
+                " For altitude progress always include measured actual altitude and the persistent target."
+                " If estimating arrival from current VS, explicitly state that constant-speed assumption;"
+                " during capture/deceleration do not claim a precise arrival time."
+            ) + (
+                " Respond in English." if lang == "en" else " Respond in Chinese.")
+            msgs.append({"role": "system", "content": "environment_context=" + json.dumps({
+                "name": domain.name, "description": domain.description}, ensure_ascii=False)})
+        msgs.extend(ExternalAgentChatApp._domain_knowledge_messages(self, "dialogue"))
+        msgs.extend(interaction_decision.history if interaction_decision is not None else self.state.history[-20:])
         msgs.append({"role": "user", "content": user_prompt})
 
         self._log_terminal(
@@ -1178,6 +2477,10 @@ class ExternalAgentChatApp:
                     "evidence": state_context.get("evidence"),
                     "risks": state_context.get("risks"),
                     "workflow": state_context.get("workflow"),
+                    "summary": state_context.get("summary"),
+                    "navigation": compact_navigation_status(
+                        state_context.get("navigation") or {}
+                    ),
                     "error": state_context.get("error"),
                 },
                 ensure_ascii=False,
@@ -1192,6 +2495,8 @@ class ExternalAgentChatApp:
         return summary + "\n"
 
     def _rewrite_tool_call_by_intent(self, user_prompt: str, name: str, args: dict[str, Any]) -> tuple[str, dict[str, Any], str | None]:
+        if getattr(self, "jev_router", None) is not None:
+            return name, args, None
         text = (user_prompt or "").strip().lower()
         target_pitch = self.fast_router._parse_target_pitch_deg(text)
         target_heading = self.fast_router._parse_target_heading_deg(text)
@@ -1258,13 +2563,96 @@ class ExternalAgentChatApp:
             return ""
         return "Executed: " + "; ".join(map(str, executed)) + "."
 
-    def _run_fast_then_slow_turn(self, user_prompt: str, source: str = "voice_input") -> None:
+    def _analyze_user_utterance(self, text: str) -> UtteranceAnalysis:
+        """Build the shared semantic view used by routing and authorization."""
+        has_active_task = False
+        tools = getattr(self, "tools", None)
+        runtime = getattr(tools, "control_runtime", None)
+        current_task = getattr(runtime, "current_task", None)
+        if callable(current_task):
+            has_active_task = current_task() is not None
+        elif callable(getattr(tools, "control_status", None)):
+            has_active_task = bool(tools.control_status().get("task") or {})
+
+        policy = getattr(self, "fast_policy", None)
+        state_query_terms = getattr(policy, "state_query_keywords", ())
+        return analyze_utterance(
+            text,
+            has_active_task=has_active_task,
+            additional_state_query_terms=state_query_terms,
+        )
+
+    def _fallback_semantic_route(self, prompt, context, failed):
+        """One small independent semantic decision; never generate a control plan here."""
+        domain = failed.domain or XPLANE_DOMAIN
+        response = self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "system", "content": ROUTE_INSTRUCTIONS +
+                       " Return only JSON with route, task_update, state_fields, context_groups."
+                       " Use only the supplied categories and field names. Do not generate a plan or reply."},
+                      {"role": "user", "content": json.dumps({
+                          "utterance": prompt, "dialogue": list(failed.history),
+                          "context": compact_model_context(context), "routes": ROUTES,
+                          "task_updates": TASK_UPDATES, "state_fields": domain.readout_fields,
+                          "context_groups": list(domain.context_groups)}, ensure_ascii=False)}],
+            response_format={"type": "json_object"}, temperature=0.0,
+            max_tokens=getattr(self, "_chat_max_tokens", 400),
+            timeout=getattr(self, "_chat_timeout_s", 6.0), **self._model_request_overrides())
+        choice = response.choices[0]
+        if choice.finish_reason == "length" or getattr(choice.message, "tool_calls", None):
+            raise ValueError("semantic route incomplete or returned tools")
+        route = parse_tool_arguments_object(choice.message.content)
+        if (set(route) != {"route", "task_update", "state_fields", "context_groups"}
+                or route.get("route") not in ROUTES or route.get("task_update") not in TASK_UPDATES):
+            raise ValueError("invalid semantic route")
+        for name, allowed in (("state_fields", domain.readout_fields), ("context_groups", domain.context_groups)):
+            if not isinstance(route[name], list) or any(not isinstance(v, str) or v not in allowed for v in route[name]):
+                raise ValueError("invalid semantic route fields")
+        if route["route"] == "state_readout" and not route["state_fields"]:
+            raise ValueError("semantic readout missing requested fields")
+        if route["route"] not in {"control_task", "task_feedback", "supervise", "handover_and_supervise"}:
+            route["task_update"] = "none"
+        decision = JevRoutingDecision(route["route"], tuple(route["state_fields"]), tuple(route["context_groups"]),
+            failed.history, source="llm_semantic_route", task_update=route["task_update"], domain=domain)
+        self._log_terminal("[llm_semantic_route] " + json.dumps(decision.to_dict(), ensure_ascii=False))
+        return decision
+
+    def _run_fast_then_slow_turn(self, user_prompt: str, source: str = "voice_input", request_id=None) -> None:
         t0 = time.perf_counter()
+        submitted_at = time.time()
+        route_done = None
+        interaction_decision = None
         fast_decision: FastPathDecision | None = None
         try:
             self.fast_inflight = True
             self.voice.transition(VoiceEventType.TURN_END, {"source": source})
-            fast_decision = self.fast_router.route(user_prompt, lang=self._current_voice_lang())
+            interaction_decision = None
+            if getattr(self, "jev_router", None) is not None:
+                context = self._build_state_context()
+                request = ExternalAgentChatApp._new_user_request(self, user_prompt, context=context, request_id=request_id)
+                request_id = request["request_id"]
+                interaction_decision = self.jev_router.route(user_prompt, context, self.state.history)
+                self._log_terminal("[jev_route] " + json.dumps(interaction_decision.to_dict(), ensure_ascii=False))
+                if interaction_decision.source == "llm_fallback":
+                    try:
+                        interaction_decision = ExternalAgentChatApp._fallback_semantic_route(
+                            self, user_prompt, context, interaction_decision)
+                    except Exception as exc:
+                        self._log_terminal("[semantic_route_failed] " + json.dumps({
+                            "request_id": request_id, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False))
+                        reply = ("The new request was not processed; the current task is unchanged."
+                                 if self._current_voice_lang() == "en" else "新请求未处理，当前任务保持不变。")
+                        fast_decision = FastPathDecision(True, "semantic_route_failed", reply, reply)
+                route_done = time.perf_counter()
+                task = (context.get("control") or {}).get("task") or {}
+                analysis = interaction_decision.analysis(user_prompt, active_task=bool(task) and bool(task.get("valid", True)))
+                if fast_decision is None and interaction_decision.route in {"supervise", "handover_and_supervise", "end_supervision"}:
+                    fast_decision = self._handle_supervision(interaction_decision, user_prompt)
+                if fast_decision is None:
+                    fast_decision = dispatch_xplane_interaction(interaction_decision, self.tools, user_prompt, lang=self._current_voice_lang())
+            else:
+                analysis = ExternalAgentChatApp._analyze_user_utterance(self, user_prompt)
+                fast_decision = self.fast_router.route(user_prompt, lang=self._current_voice_lang(), analysis=analysis)
             if fast_decision is not None:
                 show_now = self._show_backend_agent_reply or (source == "voice_input" and self._show_backend_reply_for_voice_tasks)
                 if show_now:
@@ -1285,11 +2673,52 @@ class ExternalAgentChatApp:
 
             should_run_slow = fast_decision is None or fast_decision.run_slow
             if should_run_slow:
+                tool_name = ExternalAgentChatApp._control_tool_name(self)
+                deferred_to = (
+                    None
+                    if fast_decision is None or not isinstance(fast_decision.tool_result, dict)
+                    else fast_decision.tool_result.get("deferred_to")
+                )
+                control_deferred = fast_decision is not None and (
+                    fast_decision.kind == "control_sequence_defer"
+                    or deferred_to == tool_name
+                )
+                force_control_plan = analysis.requests_control and (
+                    fast_decision is None
+                    or control_deferred
+                )
+                if (source == "voice_input" and force_control_plan
+                        and ExternalAgentChatApp._control_backend_name(self) != "jev_control"):
+                    backend = ExternalAgentChatApp._control_backend_name(self)
+                    if self._current_voice_lang() == "en":
+                        acknowledgement = {
+                            "reactive_policy": "Roger. Generating a feedback control policy.",
+                            "timed_code": "Roger. Generating a timed control program.",
+                            "sequence": "Roger. Generating the rolling control plan.",
+                        }[backend]
+                    else:
+                        acknowledgement = {
+                            "reactive_policy": "收到，正在生成反馈控制策略。",
+                            "timed_code": "收到，正在生成定时控制程序。",
+                            "sequence": "收到，正在生成滚动控制计划。",
+                        }[backend]
+                    self.root.after(0, lambda text=acknowledgement: self._speak_backend_result(text))
                 self.voice.transition(VoiceEventType.AGENT_THINKING, {"source": "slow_path"})
-                self._run_slow_turn(user_prompt, fast_decision, source=source)
+                self._run_slow_turn(
+                    user_prompt,
+                    fast_decision,
+                    source=source,
+                    force_control_plan=force_control_plan,
+                    utterance_analysis=analysis,
+                    interaction_decision=interaction_decision,
+                    request_id=request_id,
+                )
             else:
                 self.last_llm_ok_at = time.time()
                 self.last_llm_latency_ms = int((time.perf_counter() - t0) * 1000)
+                if interaction_decision is not None and fast_decision is not None:
+                    self.state.append("assistant", fast_decision.immediate_reply)
+                    self.communication.record_reply(fast_decision.immediate_reply)
                 self.voice.transition(VoiceEventType.AGENT_SPEAKING, {"source": "fast_path"})
                 if source == "voice_input" and fast_decision is not None:
                     self.root.after(0, lambda text=fast_decision.immediate_reply: self._speak_backend_result(text))
@@ -1303,15 +2732,41 @@ class ExternalAgentChatApp:
             self.root.after(0, lambda: self._set_status("Failed"))
             self.voice.transition(VoiceEventType.SILENCE_TIMEOUT, {"reason": "error"})
         finally:
+            self._log_terminal("[interaction_timing] " + json.dumps({
+                "event": "backend_turn_finished", "started_at_s": submitted_at,
+                "source": source, "prompt": user_prompt,
+                "request_id": request_id,
+                "route": interaction_decision.route if interaction_decision else None,
+                "route_ms": round((route_done - t0) * 1000, 1) if route_done is not None else None,
+                "backend_total_ms": round((time.perf_counter() - t0) * 1000, 1),
+            }, ensure_ascii=False))
             self.fast_inflight = False
             self.root.after(0, self._drain_pending_voice_prompt)
 
-    def _run_slow_turn(self, user_prompt: str, fast_decision: FastPathDecision | None = None, *, source: str = "voice_input") -> None:
+    def _run_slow_turn(
+        self,
+        user_prompt: str,
+        fast_decision: FastPathDecision | None = None,
+        *,
+        source: str = "voice_input",
+        force_control_plan: bool = False,
+        utterance_analysis: UtteranceAnalysis | None = None,
+        interaction_decision: JevRoutingDecision | None = None,
+        request_id=None,
+    ) -> None:
         t0 = time.perf_counter()
         try:
             self.llm_inflight = True
-            # 一次完整回合：可能先发生多次工具调用，最后生成 reply/overlay
-            reply, overlay, tool_events, async_jobs = self._run_llm_with_tools(user_prompt, fast_decision=fast_decision)
+            if force_control_plan:
+                reply, overlay, tool_events, async_jobs = self._run_initial_control_planner(
+                    user_prompt, interaction_decision=interaction_decision, request_id=request_id)
+            else:
+                reply, overlay, tool_events, async_jobs = self._run_llm_with_tools(
+                    user_prompt,
+                    fast_decision=fast_decision,
+                    utterance_analysis=utterance_analysis,
+                    interaction_decision=interaction_decision,
+                )
             bg_updates = self._drain_bg_summaries()
             final_reply = reply
             if async_jobs:
@@ -1325,6 +2780,7 @@ class ExternalAgentChatApp:
                 final_reply += "\n" + label + " ".join(bg_updates[:2])
 
             self.state.append("assistant", final_reply)
+            self.communication.record_reply(final_reply)
             self._send_overlay_to_plugin(overlay)
             self.last_llm_ok_at = time.time()
             self.last_llm_error = None
@@ -1352,31 +2808,119 @@ class ExternalAgentChatApp:
         finally:
             self.llm_inflight = False
 
-    def _run_llm_with_tools(self, user_prompt: str, *, fast_decision: FastPathDecision | None = None) -> tuple[str, str, list[str], list[str]]:
-        messages = self._build_messages(user_prompt, fast_decision=fast_decision)
+    def _run_llm_with_tools(
+        self,
+        user_prompt: str,
+        *,
+        fast_decision: FastPathDecision | None = None,
+        utterance_analysis: UtteranceAnalysis | None = None,
+        interaction_decision: JevRoutingDecision | None = None,
+    ) -> tuple[str, str, list[str], list[str]]:
+        messages = self._build_messages(user_prompt, fast_decision=fast_decision, interaction_decision=interaction_decision)
         tool_events: list[str] = []
         async_jobs: list[str] = []
         dedup_cache: dict[str, dict[str, Any]] = {}
+        any_tool_succeeded = False
+        reply_repair_attempted = False
 
-        # 限制工具循环轮数，避免模型异常时无限 tool-call
-        for _ in range(4):
+        # 状态已在 prompt 中，最多允许三轮，避免模型用重复工具调用拖长座舱响应。
+        for _ in range(3):
+            tool_options = ({} if interaction_decision is not None else {
+                "tools": ExternalAgentChatApp._tool_schemas_for_backend(self), "tool_choice": "auto"})
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=messages,
-                tools=AgentToolBridge.tool_schemas(),
-                tool_choice="auto",
-                temperature=0.2,
-                max_tokens=700,
+                **tool_options,
+                response_format={"type": "json_object"},
+                temperature=0.1,
+                max_tokens=getattr(self, "_chat_max_tokens", 400),
+                timeout=getattr(self, "_chat_timeout_s", 6.0),
+                **self._model_request_overrides(),
             )
             choice = response.choices[0]
             msg = choice.message
             content = msg.content or ""
+            reasoning = getattr(msg, "reasoning_content", "") or ""
+            if reasoning:
+                self._log_terminal(f"[llm_reasoning_suppressed] chars={len(reasoning)}")
             tool_calls = msg.tool_calls or []
+            if tool_calls and interaction_decision is not None:
+                raise RuntimeError("reply path returned an unauthorized tool call")
 
             if not tool_calls:
-                self._log_terminal(f"[LLM raw] {content}")
-                reply, overlay = parse_agent_payload(content)
-                return reply, overlay, tool_events, async_jobs
+                finish_reason = getattr(choice, "finish_reason", None)
+                self._log_terminal(
+                    f"[LLM final] finish_reason={finish_reason} content_chars={len(content)} reasoning_chars={len(reasoning)}"
+                )
+                parsed = None if finish_reason == "length" else _parse_strict_agent_payload(content)
+                if parsed is not None:
+                    reply, overlay = parsed
+                    self._log_terminal("[llm_reply] " + json.dumps({"reply": reply, "overlay": overlay}, ensure_ascii=False))
+                    return reply, overlay, tool_events, async_jobs
+                self._log_terminal("[llm_response_rejected] " + json.dumps({
+                    "reason": "truncated" if finish_reason == "length" else "invalid_reply_format",
+                    "finish_reason": finish_reason, "content": content}, ensure_ascii=False))
+                if interaction_decision is not None and not reply_repair_attempted:
+                    reply_repair_attempted = True
+                    self._log_terminal("[llm_reply_repair] retry=1 tools_disabled=true")
+                    messages = messages + [{"role": "user", "content": (
+                        "Your last response was empty, truncated or invalid JSON. Answer my preceding request "
+                        "now with one COMPLETE JSON object: {\"reply\":\"nonempty answer\",\"overlay\":\"short text\"}. "
+                        "Use at most two short sentences, in my configured language. No analysis or tool calls. "
+                        "Describe only the observed execution status; this reply does not change the control plan."
+                    )}]
+                    continue
+                if interaction_decision is not None:
+                    fallback = ("The text reply failed; no new control plan was submitted by this reply."
+                                if self._current_voice_lang() == "en" else "文字回复生成失败；这次回复没有提交新的控制计划。")
+                elif finish_reason != "length":
+                    fallback = ("The model returned an invalid reply format. Please try again."
+                                if self._current_voice_lang() == "en" else "模型返回的回复格式不正确，请重试。")
+                elif self._current_voice_lang() == "en":
+                    if any_tool_succeeded:
+                        fallback = "The requested operation was processed."
+                    elif tool_events:
+                        fallback = "The requested operation could not be completed because the tool output was invalid."
+                    else:
+                        fallback = "I could not produce a concise response in time."
+                elif any_tool_succeeded:
+                    fallback = "请求的操作已处理。"
+                elif tool_events:
+                    fallback = "工具输出无效，请求未能完成。"
+                else:
+                    fallback = "模型未能及时生成简洁答复。"
+                return fallback, fallback[:90], tool_events, async_jobs
+
+            control_tool_name = ExternalAgentChatApp._control_tool_name(self)
+            if any(call.function.name == control_tool_name for call in tool_calls):
+                if utterance_analysis is None:
+                    utterance_analysis = (interaction_decision.analysis(user_prompt, active_task=False)
+                                          if interaction_decision is not None else
+                                          ExternalAgentChatApp._analyze_user_utterance(self, user_prompt))
+                if utterance_analysis.requests_control:
+                    self._log_terminal(
+                        "[control_tool_reroute] "
+                        + json.dumps(
+                            {
+                                "tool": control_tool_name,
+                                "reason": "generic_loop_control_call",
+                                "authorization": "deferred_until_candidate_validates",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    return ExternalAgentChatApp._run_initial_control_planner(self, user_prompt, interaction_decision=interaction_decision)
+                self._log_terminal(
+                    "[control_tool_rejected] "
+                    + json.dumps(
+                        {
+                            "tool": control_tool_name,
+                            "reason": "control_intent_not_authorized",
+                            "acts": sorted(act.value for act in utterance_analysis.acts),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
 
             assistant_tool_calls: list[dict[str, Any]] = []
             tool_results: list[tuple[str, dict[str, Any]]] = []
@@ -1384,25 +2928,47 @@ class ExternalAgentChatApp:
                 call_id = call.id
                 name = call.function.name
                 arg_text = call.function.arguments or "{}"
+                argument_error = None
                 try:
-                    args = json.loads(arg_text)
-                except Exception:
+                    args = parse_tool_arguments_object(arg_text)
+                except (json.JSONDecodeError, TypeError, ValueError) as exc:
                     args = {}
+                    argument_error = f"{type(exc).__name__}: {exc}"
 
-                exec_name, exec_args, rewrite_note = self._rewrite_tool_call_by_intent(user_prompt, name, args)
-                cache_key = ""
-                if exec_name in {"set_target_pitch_deg", "turn_to_heading"}:
-                    cache_key = f"{exec_name}:{json.dumps(exec_args, sort_keys=True, ensure_ascii=False)}"
-                if cache_key and cache_key in dedup_cache:
-                    result = dict(dedup_cache[cache_key])
-                    result["deduped"] = True
+                if argument_error is not None:
+                    exec_name, exec_args, rewrite_note = name, {}, None
+                    cache_key = ""
+                    result = {
+                        "ok": False,
+                        "error": "invalid_tool_arguments_json",
+                        "detail": argument_error,
+                    }
+                elif name == control_tool_name:
+                    exec_name, exec_args, rewrite_note = name, args, None
+                    cache_key = ""
+                    result = {
+                        "ok": False,
+                        "error": "control_intent_not_authorized",
+                    }
                 else:
+                    exec_name, exec_args, rewrite_note = self._rewrite_tool_call_by_intent(
+                        user_prompt,
+                        name,
+                        args,
+                    )
+                    cache_key = ""
                     if exec_name in {"set_target_pitch_deg", "turn_to_heading"}:
-                        result = self.tools.execute_async(exec_name, exec_args)
+                        cache_key = f"{exec_name}:{json.dumps(exec_args, sort_keys=True, ensure_ascii=False)}"
+                    if cache_key and cache_key in dedup_cache:
+                        result = dict(dedup_cache[cache_key])
+                        result["deduped"] = True
                     else:
-                        result = self.tools.execute(exec_name, exec_args)
-                    if cache_key:
-                        dedup_cache[cache_key] = dict(result)
+                        if exec_name in {"set_target_pitch_deg", "turn_to_heading"}:
+                            result = self.tools.execute_async(exec_name, exec_args)
+                        else:
+                            result = self.tools.execute(exec_name, exec_args)
+                        if cache_key:
+                            dedup_cache[cache_key] = dict(result)
 
                 if rewrite_note is not None:
                     result = {
@@ -1414,6 +2980,7 @@ class ExternalAgentChatApp:
                 if result.get("mode") == "async" and result.get("accepted"):
                     async_jobs.append(f"{exec_name}(job={result.get('job_id')})")
                 ok = bool(result.get("ok"))
+                any_tool_succeeded = any_tool_succeeded or ok
                 label = f"{name}->{exec_name}" if exec_name != name else name
                 tool_events.append(f"Tool {label}: {'OK' if ok else 'FAILED'}")
                 if rewrite_note is not None:
@@ -1432,13 +2999,14 @@ class ExternalAgentChatApp:
                 )
                 tool_results.append((call_id, result))
 
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": content,
-                    "tool_calls": assistant_tool_calls,
-                }
-            )
+            assistant_message: dict[str, Any] = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": assistant_tool_calls,
+            }
+            if reasoning:
+                assistant_message["reasoning_content"] = reasoning
+            messages.append(assistant_message)
             for call_id, result in tool_results:
                 messages.append(
                     {
@@ -1448,7 +3016,11 @@ class ExternalAgentChatApp:
                     }
                 )
 
-        raise RuntimeError("Tool-call loop exceeded max rounds without final assistant JSON output.")
+        if self._current_voice_lang() == "en":
+            fallback = "The tool request did not complete after three bounded attempts."
+        else:
+            fallback = "工具请求在三次限定尝试后仍未完成。"
+        return fallback, fallback[:90], tool_events, async_jobs
 
     @staticmethod
     def _truncate_utf8_safe(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -1483,6 +3055,7 @@ class ExternalAgentChatApp:
 
     def _refresh_health(self) -> None:
         now = time.time()
+        self._schedule_control_replan()
 
         latest = self.monitor.get_latest()
         xpc_err = self.monitor.get_last_error()
@@ -1537,18 +3110,33 @@ class ExternalAgentChatApp:
             text="TTS Playback: Active" if tts_active else "TTS Playback: Idle",
         )
 
-        base_status = self.status_var.get().split(" | Voice:")[0]
+        base_status = self.status_var.get()
+        for marker in (" | Voice Gateway:", " | Strategy:", " | Control:"):
+            base_status = base_status.split(marker, 1)[0]
         if self.fast_inflight:
             base_status = "Fast path running..."
+        control = self.tools.control_status()
+        backend = str(control.get("backend") or ExternalAgentChatApp._control_backend_name(self))
+        label = f"{backend}/{control.get('low_level', 'direct')}" if backend == "jev_control" else backend
+        control_suffix = f" | Control: {label}/{control['runtime_mode']}/{control['authority']}"
+        if backend == "jev_control":
+            decision = control.get("last_decision") or {}
+            tactic = control.get("current_tactic") or {}
+            control_suffix += f"/{control.get('reason', '')}"
+            if tactic:
+                control_suffix += f" intent={tactic['id']}"
+            if decision:
+                control_suffix += f" {decision.get('choice')} {decision.get('latency_ms')}ms"
         if self.voice_config.enabled:
             strategy = self._build_strategy_context()
             self.status_var.set(
                 f"{base_status} | Voice Gateway: {voice_state}"
                 + f" | Strategy: v{strategy['version']}"
+                + control_suffix
             )
             self._sync_voice_transcript_to_chat()
         else:
-            self.status_var.set(base_status)
+            self.status_var.set(base_status + control_suffix)
 
     def run(self) -> None:
         key = self.voice_ptt_key_var.get().strip().upper() or "F12"
@@ -1559,16 +3147,26 @@ class ExternalAgentChatApp:
                 self.voice_button.configure(text=self._voice_text("voice_stop"))
             else:
                 self.voice_button.configure(text=self._voice_text("voice_start"))
+        if self.partner_observer is not None:
+            self.partner_observer.start()
         self.root.mainloop()
 
     def _on_close(self) -> None:
         try:
+            if self.partner_observer is not None:
+                self.partner_observer.stop()
             self._stop_background.set()
             self._stop_strategy.set()
             if self.voice_session is not None:
                 self.voice_session.stop()
             self.proactive_watchdog.stop()
+            self.tools.stop()
+            if self.jev_router is not None:
+                self.jev_router.close()
             self.monitor.stop()
+            close_executor = getattr(self.executor, "close", None)
+            if callable(close_executor):
+                close_executor()
         finally:
             self.root.destroy()
 
@@ -1576,6 +3174,9 @@ class ExternalAgentChatApp:
         interval_ms = 1500
         while not self._stop_strategy.is_set():
             try:
+                if not hasattr(self, "root") or self.root is None:
+                    time.sleep(0.5)
+                    continue
                 state_context = self._build_state_context()
                 delta = {
                     "language": "zh",
@@ -1643,6 +3244,8 @@ class ExternalAgentChatApp:
         clean = (prompt or "").strip()
         if not clean:
             return
+        request = ExternalAgentChatApp._new_user_request(self, clean)
+        self._log_terminal("[user_input] " + json.dumps({"source": source, "text": clean}, ensure_ascii=False))
         self.voice.transition(VoiceEventType.USER_SPEAKING, {"source": source})
         self._append_chat("Pilot [voice]", clean)
         self.state.append("user", clean)
@@ -1651,7 +3254,8 @@ class ExternalAgentChatApp:
             self._log_terminal(f"[voice_backend_dispatch] {clean}")
         else:
             self._set_status(self._voice_text("processing"))
-        threading.Thread(target=self._run_fast_then_slow_turn, args=(clean, source), daemon=True).start()
+        threading.Thread(target=self._run_fast_then_slow_turn,
+                         args=(clean, source, request["request_id"]), daemon=True).start()
 
     def _maybe_submit_voice_final(self, final_text: str) -> bool:
         """Dispatch one pilot ASR final to backend or gateway speech."""
@@ -1660,19 +3264,14 @@ class ExternalAgentChatApp:
         text = (final_text or "").strip()
         if not text:
             return False
-        decision = self._classify_voice_final(text)
-        self._log_terminal(
-            "[voice_intent] "
-            + json.dumps(asdict(decision), ensure_ascii=False)
-        )
-        if decision.intent == "smalltalk":
-            self._allow_gateway_tts(True, ttl_s=8.0)
-            self._log_terminal(f"[voice_auto_submit] bypass backend: {text}")
-            return False
-        if decision.intent == "unclear":
-            self._allow_gateway_tts(True, ttl_s=10.0)
-            self._log_terminal(f"[voice_auto_submit] unclear, keep in voice gateway: {text}")
-            return False
+        if getattr(self, "jev_router", None) is None:
+            decision = self._classify_voice_final(text)
+            self._log_terminal("[voice_intent] " + json.dumps(asdict(decision), ensure_ascii=False))
+            if decision.intent in {"smalltalk", "unclear"}:
+                self._allow_gateway_tts(True, ttl_s=10.0)
+                self._log_terminal(f"[voice_auto_submit] keep in voice gateway: {text}")
+                return False
+        # Jev routing happens once in the backend worker, never on the Tk UI thread.
         self._allow_gateway_tts(False, ttl_s=0.5)
         if text == self._voice_pilot_final_last_handled:
             return False
@@ -1753,6 +3352,7 @@ class ExternalAgentChatApp:
                 ],
                 temperature=0.0,
                 max_tokens=80,
+                **self._model_request_overrides(),
             )
             content = response.choices[0].message.content or ""
             data = json.loads(content[content.find("{") : content.rfind("}") + 1])
@@ -1771,44 +3371,36 @@ class ExternalAgentChatApp:
         t = (text or "").strip().lower()
         if not t:
             return False
-        keywords = (
-            "航向",
-            "高度",
-            "速度",
-            "油门",
-            "襟翼",
-            "起落架",
-            "俯仰",
-            "滚转",
-            "舵",
-            "爬升",
-            "下降",
-            "转向",
-            "设置",
-            "调整",
-            "执行",
-            "检查",
-            "读取",
-            "状态",
+        analysis = ExternalAgentChatApp._analyze_user_utterance(self, t)
+        if analysis.is_flight_related:
+            return True
+
+        # These domain concepts are relevant to the co-pilot even when the
+        # utterance is neither a telemetry query nor a control request.
+        aviation_context_terms = (
+            "飞机",
+            "飞行",
+            "副驾",
+            "驾驶",
+            "机场",
+            "跑道",
+            "失速",
+            "超速",
             "风险",
             "告警",
-            "接管",
             "自动驾驶",
-            "heading",
-            "altitude",
-            "speed",
-            "throttle",
-            "flaps",
-            "gear",
-            "turn",
-            "climb",
-            "descend",
-            "set",
-            "check",
-            "read",
-            "status",
+            "x-plane",
+            "xplane",
+            "aircraft",
+            "flight",
+            "copilot",
+            "airport",
+            "runway",
+            "stall",
+            "overspeed",
+            "autopilot",
         )
-        return any(k in t for k in keywords)
+        return any(term in t for term in aviation_context_terms)
 
     def _allow_gateway_tts(self, allowed: bool, *, ttl_s: float) -> None:
         session = self.voice_session
@@ -1819,9 +3411,9 @@ class ExternalAgentChatApp:
         except Exception as exc:
             self._log_terminal(f"[voice_gateway_tts_policy] failed: {type(exc).__name__}: {exc}")
 
-    def _speak_backend_result(self, text: str) -> None:
+    def _speak_backend_result(self, text: str, *, verbatim: bool = False) -> None:
         """Convert backend result into pilot-friendly speech and send ChatTTSText."""
-        playback_text = self._build_voice_playback_text(text, lang=self._current_voice_lang())
+        playback_text = text.strip() if verbatim else self._build_voice_playback_text(text, lang=self._current_voice_lang())
         if not playback_text:
             return
         if playback_text != self._voice_playback_text_last:
@@ -1839,6 +3431,14 @@ class ExternalAgentChatApp:
         else:
             self._set_status(self._voice_text("tts_unavailable"))
 
+    def _speak_proactive_result(self, text: str, started: float) -> None:
+        if (getattr(self, "_voice_ptt_pressed", False)
+                or getattr(self, "_last_voice_input_started", 0) > started
+                or getattr(self, "fast_inflight", False) or getattr(self, "llm_inflight", False)):
+            self._log_terminal("[proactive_suppressed] user_turn_has_priority")
+            return
+        self._speak_backend_result(text, verbatim=True)
+
     @staticmethod
     def _build_voice_playback_text(text: str, *, lang: str = "zh") -> str:
         """Sanitize backend text for speech without changing auditable Backend UI text."""
@@ -1846,6 +3446,11 @@ class ExternalAgentChatApp:
         if not clean:
             return ""
         clean = re.sub(r"\boverlay\s*[:：]\s*[^。！？.!?]*(?:[。！？.!?]|$)", "", clean, flags=re.IGNORECASE).strip()
+        operational_prefixes = (
+            "收到", "控制计划", "请求的操作", "模型未能", "roger", "control plan", "the requested operation",
+        )
+        if clean.lower().startswith(operational_prefixes):
+            return ExternalAgentChatApp._trim_voice_text(clean, 140 if lang == "en" else 90, lang=lang)
         translated = ExternalAgentChatApp._translate_backend_voice_summary(clean, lang=lang)
         if translated:
             return translated
@@ -2139,8 +3744,20 @@ class ExternalAgentChatApp:
 
 def main() -> int:
     load_env_files()
-    app = ExternalAgentChatApp()
-    app.run()
+    log_dir = Path(os.getenv("COPILOT_AGENT_LOG_DIR", "logs/agent"))
+    if not log_dir.is_absolute():
+        log_dir = Path(__file__).resolve().parent / log_dir
+    with AgentRunLog(log_dir):
+        print("[run_config] " + json.dumps({key: os.getenv(key) for key in (
+            "OPENAI_MODEL", "COPILOT_CONTROL_BACKEND", "COPILOT_CONTROL_MODE",
+            "COPILOT_INTERACTION_ROUTER", "JEV_MODEL", "JEV_DECISION_HZ",
+            "JEV_TIMEOUT_S", "JEV_MAX_HOLD_S", "JEV_MAX_STATE_AGE_S", "JEV_CONTROL_STEPS",
+            "JEV_LOW_LEVEL", "JEV_AP_AUTOTHROTTLE", "JEV_AP_VS_OPTIONS_FPM",
+            "JEV_C172_ROTATE_KTS", "JEV_C172_CLIMB_KTS", "JEV_C172_HANDOFF_AGL_FT",
+            "COPILOT_PLANNING_AIRCRAFT",
+        )}), flush=True)
+        app = ExternalAgentChatApp()
+        app.run()
     return 0
 
 

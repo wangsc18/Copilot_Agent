@@ -273,6 +273,13 @@ class XPlaneConnect(object):
         # Send
         self.sendUDP(buffer)
 
+    def sendCOMM(self, command):
+        """Execute one X-Plane command using XPC's COMM packet."""
+        encoded = command.encode("ascii")
+        if not 1 <= len(encoded) <= 255:
+            raise ValueError("command must contain 1-255 ASCII bytes")
+        self.sendUDP(struct.pack("<4sxB", b"COMM", len(encoded)) + encoded)
+
     # DREF Manipulation
     def sendDREF(self, dref, values):
         """Sets the specified dataref to the specified value.

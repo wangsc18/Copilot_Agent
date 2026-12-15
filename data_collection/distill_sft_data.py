@@ -262,6 +262,11 @@ def distill_event(ev: dict, client, model: str, guard: ActionGuard, sop_policy, 
 
 
 def main(argv: list[str]) -> int:
+    if (os.getenv("ALLOW_LEGACY_RAW_CONTROL_DISTILL") or "").strip().lower() not in {"1", "true", "yes", "on"}:
+        print("[error] raw-control distillation is disabled by default")
+        print("[info] use: python data_collection/build_control_sequence_sft.py")
+        print("[info] set ALLOW_LEGACY_RAW_CONTROL_DISTILL=1 only for isolated legacy experiments")
+        return 2
     _load_env()
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:

@@ -1,0 +1,16 @@
+# Local runtime data
+data/projects/*
+!data/projects/.gitkeep
+
+# Local environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Packaging output and operating-system files
+build/
+dist/
+.DS_Store
+Thumbs.db

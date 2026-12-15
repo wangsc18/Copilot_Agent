@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "subjects": [
+    {"id": "normal_takeoff", "label": "Normal Takeoff", "task_text": "Perform a normal takeoff and establish a stable initial climb."},
+    {"id": "traffic_pattern", "label": "Traffic Pattern", "task_text": "Fly a standard traffic pattern using the assigned runway and procedures."},
+    {"id": "normal_landing", "label": "Normal Landing", "task_text": "Perform a stabilized approach and normal landing."},
+    {"id": "go_around", "label": "Go-Around", "task_text": "Recognize the go-around condition and execute the published go-around procedure."},
+    {"id": "stall_recovery", "label": "Stall Recovery", "task_text": "Recognize the stall indication and recover using the approved training procedure."},
+    {"id": "engine_failure", "label": "Engine Failure", "task_text": "Respond to the instructor-injected engine failure using the approved checklist and flight path."},
+    {"id": "instrument_flight", "label": "Instrument Flight", "task_text": "Maintain the assigned instrument flight parameters and comply with instructor clearances."},
+    {"id": "custom_preloaded", "label": "Custom Preloaded Task", "task_text": "Use task_text_override from session_setup.json for this session."}
+  ]
+}
+

@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "pack_id": "xp11-c172-systems-v1",
+  "profile_ids": ["xp11-default-c172sp-v1"],
+  "scope": "Concise X-Plane C172 simulation reference; not an exhaustive emergency checklist. Text is paraphrased. Project notes are separate from manual facts.",
+  "sources": {
+    "xp172": {
+      "title": "Laminar Research X-Plane Cessna 172 Pilot Operating Manual (2017)",
+      "url": "https://www.x-plane.com/manuals/C172_Pilot_Operating_Manual.pdf",
+      "sections": "Oil Temperature/Pressure and Ammeter p19; Switch Panel pp25-26; Flap Lever p28; Annunciator Panel p29"
+    },
+    "xp11_datarefs": {
+      "title": "Installed X-Plane 11 Resources/plugins/DataRefs.txt",
+      "entries": ["sim/cockpit2/electrical/generator_on", "sim/cockpit2/controls/flap_ratio", "sim/flightmodel2/controls/flap_handle_deploy_ratio"]
+    },
+    "project": {
+      "title": "Project observation and execution interpretation, not a manufacturer checklist",
+      "files": ["agent_core/aircraft_systems.py", "agent_core/flight_skills.py", "agent_core/flight_skill_runtime.py"]
+    }
+  },
+  "topics": [
+    {
+      "id": "oil_system",
+      "source_ids": ["xp172"],
+      "text": "The manual gives 50-90 psi as normal operating oil pressure. Abnormal pressure can damage the engine. OIL PRESS warns of low pressure; insufficient oil or pump failure are possible causes. Interpret with operating condition, oil temperature and recent readings, rather than diagnosing the pump alone."
+    },
+    {
+      "id": "electrical_supply",
+      "source_ids": ["xp172", "xp11_datarefs"],
+      "text": "The alternator supplies electrical loads and charges the battery. VOLTS warns of inadequate charging; the battery can continue supplying loads while depleting. An ammeter indicates charging or discharging. generator_on is a switch setting, not measured charging performance."
+    },
+    {
+      "id": "fuel_and_ignition",
+      "source_ids": ["xp172"],
+      "text": "Fuel-pressure cautions can arise from supply loss, leakage or pump problems. Magnetos supply spark ignition. Electrical-supply failure and loss of engine power are therefore different indications, not interchangeable diagnoses."
+    },
+    {
+      "id": "flap_controls",
+      "source_ids": ["xp172", "xp11_datarefs"],
+      "text": "The flap lever selects deployment. In X-Plane, flap_ratio represents the command, while flightmodel2/controls/flap_handle_deploy_ratio reports actual deployment, including gradual movement."
+    },
+    {
+      "id": "warning_interpretation",
+      "source_ids": ["project"],
+      "text": "Project guidance: a running engine and a stable flight path do not disprove an active subsystem warning. Review an unreported persistent warning before waiting for flight degradation. Report the measured issue even if its precise cause is uncertain. Use current readings over earlier alerts; distinguish recovery from an unchanged fault."
+    },
+    {
+      "id": "command_feedback",
+      "source_ids": ["project"],
+      "text": "Project guidance: compare a changed command with time-ordered actual feedback, allowing normal actuation time. A sustained mismatch warrants review; a successful write is not proof of movement. If no change was requested and both values remain equal, an untested actuator failure may be unobservable. Do not invent a diagnosis from the list of available test faults."
+    },
+    {
+      "id": "response_capabilities",
+      "source_ids": ["project"],
+      "text": "Project guidance: consult current controller capabilities. Advice, maintaining controllable flight and a supported intervention are distinct responses. An electrical or oil warning alone does not prove complete power loss. For actual loss of usable power, evaluate the available glide skill and aircraft reference speed. Engine restart, electrical switching and landing procedures must not be claimed as executed unless an available tool and readback establish them."
+    }
+  ]
+}

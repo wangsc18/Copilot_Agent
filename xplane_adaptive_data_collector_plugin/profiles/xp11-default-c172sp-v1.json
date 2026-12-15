@@ -1,0 +1,211 @@
+{
+  "profile_schema_version": 1,
+  "profile_id": "xp11-default-c172sp-v1",
+  "display_name": "X-Plane 11 Default Cessna 172SP",
+  "status": "approved",
+  "aircraft_match": {
+    "xplane_major": 11,
+    "acf_filenames": ["Cessna_172SP.acf"],
+    "acf_path_suffixes": ["Aircraft/Laminar Research/Cessna 172SP/Cessna_172SP.acf"],
+    "icao": ["C172"]
+  },
+  "sampling": {
+    "control_hz": 20,
+    "state_hz": 20,
+    "max_gap_periods": 3
+  },
+  "controls": [
+    {
+      "name": "set_pitch_cmd",
+      "label": "Pitch control",
+      "kind": "continuous",
+      "sources": [{"path": "sim/joystick/yoke_pitch_ratio"}],
+      "raw": {"min": -1.0, "max": 1.0, "neutral": 0.0, "deadband": 0.02},
+      "normalization": {"output_min": -1.0, "output_max": 1.0, "invert": false},
+      "calibration": {"min_span": 1.0, "direction": "increasing", "crosstalk_tolerance": 0.3, "enforce_crosstalk": false}
+    },
+    {
+      "name": "set_roll_cmd",
+      "label": "Roll control",
+      "kind": "continuous",
+      "sources": [{"path": "sim/joystick/yoke_roll_ratio"}],
+      "raw": {"min": -1.0, "max": 1.0, "neutral": 0.0, "deadband": 0.02},
+      "normalization": {"output_min": -1.0, "output_max": 1.0, "invert": false},
+      "calibration": {"min_span": 1.0, "direction": "increasing", "crosstalk_tolerance": 0.3, "enforce_crosstalk": false}
+    },
+    {
+      "name": "set_rudder_cmd",
+      "label": "Rudder control",
+      "kind": "continuous",
+      "sources": [{"path": "sim/joystick/yoke_heading_ratio"}],
+      "raw": {"min": -1.0, "max": 1.0, "neutral": 0.0, "deadband": 0.02},
+      "normalization": {"output_min": -1.0, "output_max": 1.0, "invert": false},
+      "calibration": {"min_span": 1.0, "direction": "increasing", "crosstalk_tolerance": 0.3, "enforce_crosstalk": false}
+    },
+    {
+      "name": "set_throttle",
+      "label": "Throttle lever 1",
+      "kind": "continuous",
+      "sources": [
+        {"path": "sim/cockpit2/engine/actuators/throttle_ratio", "array_index": 0},
+        {"path": "sim/flightmodel/engine/ENGN_thro", "array_index": 0}
+      ],
+      "raw": {"min": 0.0, "max": 1.0, "neutral": 0.0, "deadband": 0.02},
+      "normalization": {"output_min": 0.0, "output_max": 1.0, "invert": false},
+      "calibration": {"min_span": 0.7, "direction": "increasing", "crosstalk_tolerance": 0.2, "enforce_crosstalk": false}
+    },
+    {
+      "name": "set_speedbrake",
+      "label": "Speedbrake lever",
+      "kind": "latched",
+      "sources": [
+        {"path": "sim/flightmodel/controls/sbrkrqst"},
+        {"path": "sim/cockpit2/controls/speedbrake_ratio"}
+      ],
+      "raw": {"min": -0.5, "max": 1.5, "neutral": 0.0, "deadband": 0.05},
+      "normalization": {"output_min": -0.5, "output_max": 1.5, "invert": false},
+      "calibration": {"min_span": 0.5, "direction": "increasing", "crosstalk_tolerance": 0.2, "enforce_crosstalk": false}
+    },
+    {
+      "name": "set_flaps",
+      "label": "Flap lever",
+      "kind": "latched",
+      "sources": [
+        {"path": "sim/flightmodel/controls/flaprqst"},
+        {"path": "sim/cockpit2/controls/flap_ratio"}
+      ],
+      "raw": {"min": 0.0, "max": 1.0, "neutral": 0.0, "deadband": 0.05},
+      "normalization": {"output_min": 0.0, "output_max": 1.0, "invert": false},
+      "calibration": {"min_span": 0.5, "direction": "increasing", "crosstalk_tolerance": 0.2, "enforce_crosstalk": false}
+    },
+    {
+      "name": "set_gear",
+      "label": "Landing gear handle",
+      "kind": "latched",
+      "sources": [
+        {"path": "sim/cockpit/switches/gear_handle_status"},
+        {"path": "sim/cockpit2/controls/gear_handle_down"}
+      ],
+      "raw": {"min": 0.0, "max": 1.0, "neutral": 1.0, "deadband": 0.0},
+      "normalization": {"output_min": 0.0, "output_max": 1.0, "invert": false},
+      "calibration": {"min_span": 0.5, "direction": "increasing", "crosstalk_tolerance": 0.2, "enforce_crosstalk": false}
+    },
+    {
+      "name": "parkbrake",
+      "label": "Parking brake",
+      "kind": "latched",
+      "sources": [
+        {"path": "sim/flightmodel/controls/parkbrake"},
+        {"path": "sim/cockpit2/controls/parking_brake_ratio"}
+      ],
+      "raw": {"min": 0.0, "max": 1.0, "neutral": 0.0, "deadband": 0.0},
+      "normalization": {"output_min": 0.0, "output_max": 1.0, "invert": false},
+      "calibration": {"min_span": 0.5, "direction": "increasing", "crosstalk_tolerance": 0.2, "enforce_crosstalk": false}
+    }
+  ],
+  "states": [
+    {"name": "pitch_deg", "label": "Pitch angle", "required": true, "sources": [{"path": "sim/flightmodel/position/theta"}]},
+    {"name": "roll_deg", "label": "Roll angle", "required": true, "sources": [{"path": "sim/flightmodel/position/phi"}]},
+    {"name": "heading_deg", "label": "Heading", "required": true, "sources": [{"path": "sim/flightmodel/position/psi"}]},
+    {"name": "elevation_m", "label": "Elevation", "required": true, "sources": [{"path": "sim/flightmodel/position/elevation"}]},
+    {"name": "latitude_deg", "label": "Latitude", "required": false, "sources": [{"path": "sim/flightmodel/position/latitude"}]},
+    {"name": "longitude_deg", "label": "Longitude", "required": false, "sources": [{"path": "sim/flightmodel/position/longitude"}]},
+    {"name": "airspeed_kts", "label": "Indicated airspeed", "required": true, "sources": [{"path": "sim/cockpit2/gauges/indicators/airspeed_kts_pilot"}]},
+    {"name": "ground_speed_mps", "label": "Ground speed (m/s)", "required": true, "sources": [{"path": "sim/flightmodel2/position/groundspeed"}]},
+    {"name": "vertical_speed_fpm", "label": "Vertical speed", "required": true, "sources": [{"path": "sim/cockpit2/gauges/indicators/vvi_fpm_pilot"}]},
+    {"name": "altitude_ft", "label": "Indicated altitude", "required": true, "sources": [{"path": "sim/cockpit2/gauges/indicators/altitude_ft_pilot"}]},
+    {"name": "gear_deploy_ratio_1", "label": "Gear deploy ratio", "required": false, "sources": [{"path": "sim/flightmodel2/gear/deploy_ratio", "array_index": 0}]},
+    {"name": "elevator_trim_ratio", "label": "Elevator trim", "required": false, "sources": [{"path": "sim/flightmodel2/controls/elevator_trim"}, {"path": "sim/flightmodel/controls/elv_trim"}]},
+    {"name": "engine_rpm_1", "label": "Engine RPM", "required": false, "sources": [{"path": "sim/cockpit2/engine/indicators/engine_speed_rpm", "array_index": 0}]},
+    {"name": "fuel_flow_kg_sec_1", "label": "Fuel flow", "required": false, "sources": [{"path": "sim/cockpit2/engine/indicators/fuel_flow_kg_sec", "array_index": 0}]},
+    {"name": "wind_speed_kts", "label": "Wind speed", "required": false, "sources": [{"path": "sim/cockpit2/gauges/indicators/wind_speed_kts"}]},
+    {"name": "wind_direction_deg_mag", "label": "Magnetic wind direction", "required": false, "sources": [{"path": "sim/cockpit2/gauges/indicators/wind_heading_deg_mag"}]},
+    {"name": "sim_running_time_s", "label": "Simulation running time", "required": false, "sources": [{"path": "sim/time/total_running_time_sec"}]},
+    {"name": "flight_time_s", "label": "Simulation flight time", "required": false, "sources": [{"path": "sim/time/total_flight_time_sec"}]},
+    {"name": "sim_paused", "label": "Simulation paused", "required": false, "sources": [{"path": "sim/time/paused"}]},
+    {"name": "sim_in_replay", "label": "Simulation replay mode", "required": false, "sources": [{"path": "sim/time/is_in_replay"}]},
+    {"name": "sim_speed_actual", "label": "Actual simulation speed ratio", "required": false, "sources": [{"path": "sim/time/sim_speed_actual"}]},
+
+    {"name": "roll_rate_deg_s", "label": "Body roll rate", "required": false, "sources": [{"path": "sim/flightmodel/position/P"}]},
+    {"name": "pitch_rate_deg_s", "label": "Body pitch rate", "required": false, "sources": [{"path": "sim/flightmodel/position/Q"}]},
+    {"name": "yaw_rate_deg_s", "label": "Body yaw rate", "required": false, "sources": [{"path": "sim/flightmodel/position/R"}]},
+    {"name": "angle_of_attack_deg", "label": "Angle of attack", "required": false, "sources": [{"path": "sim/flightmodel/position/alpha"}]},
+    {"name": "sideslip_deg", "label": "Sideslip angle", "required": false, "sources": [{"path": "sim/flightmodel/position/beta"}]},
+    {"name": "flight_path_pitch_deg", "label": "Flight path pitch angle", "required": false, "sources": [{"path": "sim/flightmodel/position/vpath"}]},
+    {"name": "flight_path_heading_deg", "label": "Flight path heading", "required": false, "sources": [{"path": "sim/flightmodel/position/hpath"}]},
+    {"name": "true_airspeed_m_s", "label": "True airspeed", "required": false, "sources": [{"path": "sim/flightmodel/position/true_airspeed"}]},
+    {"name": "heading_magnetic_deg", "label": "Aircraft magnetic heading", "required": false, "sources": [{"path": "sim/flightmodel/position/mag_psi"}]},
+    {"name": "normal_load_g", "label": "Normal load factor", "required": false, "sources": [{"path": "sim/flightmodel/forces/g_nrml"}]},
+    {"name": "axial_load_g", "label": "Axial load factor", "required": false, "sources": [{"path": "sim/flightmodel/forces/g_axil"}]},
+    {"name": "side_load_g", "label": "Side load factor", "required": false, "sources": [{"path": "sim/flightmodel/forces/g_side"}]},
+    {"name": "actual_elevator_deg", "label": "Actual elevator 1 deflection", "required": false, "sources": [{"path": "sim/flightmodel/controls/hstab1_elv1def"}]},
+    {"name": "actual_left_aileron_deg", "label": "Actual left aileron 1 deflection", "required": false, "sources": [{"path": "sim/flightmodel/controls/lail1def"}]},
+    {"name": "actual_right_aileron_deg", "label": "Actual right aileron 1 deflection", "required": false, "sources": [{"path": "sim/flightmodel/controls/rail1def"}]},
+    {"name": "actual_rudder_deg", "label": "Actual rudder 1 deflection", "required": false, "sources": [{"path": "sim/flightmodel/controls/vstab1_rud1def"}]},
+    {"name": "actual_flap_ratio", "label": "Actual flap deployment", "required": false, "sources": [{"path": "sim/flightmodel2/controls/flap_handle_deploy_ratio"}]},
+    {"name": "actual_speedbrake_ratio", "label": "Actual speedbrake deployment", "required": false, "sources": [{"path": "sim/flightmodel2/controls/speedbrake_ratio"}]},
+    {"name": "pitch_control_ratio", "label": "Augmented pitch control ratio", "required": false, "sources": [{"path": "sim/flightmodel2/controls/pitch_ratio"}]},
+    {"name": "roll_control_ratio", "label": "Augmented roll control ratio", "required": false, "sources": [{"path": "sim/flightmodel2/controls/roll_ratio"}]},
+    {"name": "yaw_control_ratio", "label": "Augmented yaw control ratio", "required": false, "sources": [{"path": "sim/flightmodel2/controls/heading_ratio"}]},
+    {"name": "aileron_trim_ratio", "label": "Aileron trim", "required": false, "sources": [{"path": "sim/flightmodel2/controls/aileron_trim"}, {"path": "sim/flightmodel/controls/ail_trim"}]},
+    {"name": "rudder_trim_ratio", "label": "Rudder trim", "required": false, "sources": [{"path": "sim/flightmodel2/controls/rudder_trim"}, {"path": "sim/flightmodel/controls/rud_trim"}]},
+
+    {"name": "hsi_source_select", "label": "Pilot HSI navigation source", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/HSI_source_select_pilot"}]},
+    {"name": "nav1_power", "label": "NAV1 receiver power", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/nav1_power"}]},
+    {"name": "nav1_active_frequency_10hz", "label": "NAV1 active frequency in 10 Hz units", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/nav1_frequency_hz"}, {"path": "sim/cockpit/radios/nav1_freq_hz"}]},
+    {"name": "nav1_standby_frequency_10hz", "label": "NAV1 standby frequency in 10 Hz units", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/nav1_standby_frequency_hz"}, {"path": "sim/cockpit/radios/nav1_stdby_freq_hz"}]},
+    {"name": "nav1_course_deg_mag", "label": "NAV1 selected OBS course", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/nav1_course_deg_mag_pilot"}, {"path": "sim/cockpit2/radios/actuators/nav1_obs_deg_mag_pilot"}, {"path": "sim/cockpit/radios/nav1_obs_degm"}]},
+    {"name": "nav1_navaid_type", "label": "NAV1 received navaid type", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_type"}]},
+    {"name": "nav1_bearing_deg_mag", "label": "NAV1 indicated magnetic bearing", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_bearing_deg_mag"}]},
+    {"name": "nav1_relative_bearing_deg", "label": "NAV1 indicated relative bearing", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_relative_bearing_deg"}]},
+    {"name": "nav1_from_to", "label": "NAV1 TO FROM flag", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_flag_from_to_pilot"}, {"path": "sim/cockpit/radios/nav1_fromto"}]},
+    {"name": "nav1_horizontal_signal", "label": "NAV1 lateral signal valid", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_display_horizontal"}]},
+    {"name": "nav1_vertical_signal", "label": "NAV1 vertical signal valid", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_display_vertical"}]},
+    {"name": "nav1_glideslope_flag", "label": "NAV1 glideslope warning flag", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_flag_glideslope_mech"}, {"path": "sim/cockpit2/radios/indicators/nav1_flag_glideslope"}]},
+    {"name": "nav1_lateral_deviation_dots", "label": "NAV1 lateral CDI deflection", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_hdef_dots_pilot"}, {"path": "sim/cockpit/radios/nav1_hdef_dot"}]},
+    {"name": "nav1_vertical_deviation_dots", "label": "NAV1 glideslope deflection", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_vdef_dots_pilot"}, {"path": "sim/cockpit/radios/nav1_vdef_dot"}]},
+    {"name": "nav1_has_dme", "label": "NAV1 DME signal valid", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_has_dme"}, {"path": "sim/cockpit/radios/nav1_has_dme"}]},
+    {"name": "nav1_dme_distance_nm", "label": "NAV1 DME distance", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav1_dme_distance_nm"}, {"path": "sim/cockpit/radios/nav1_dme_dist_m"}]},
+
+    {"name": "nav2_power", "label": "NAV2 receiver power", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/nav2_power"}]},
+    {"name": "nav2_active_frequency_10hz", "label": "NAV2 active frequency in 10 Hz units", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/nav2_frequency_hz"}, {"path": "sim/cockpit/radios/nav2_freq_hz"}]},
+    {"name": "nav2_standby_frequency_10hz", "label": "NAV2 standby frequency in 10 Hz units", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/nav2_standby_frequency_hz"}, {"path": "sim/cockpit/radios/nav2_stdby_freq_hz"}]},
+    {"name": "nav2_course_deg_mag", "label": "NAV2 selected OBS course", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/nav2_course_deg_mag_pilot"}, {"path": "sim/cockpit2/radios/actuators/nav2_obs_deg_mag_pilot"}, {"path": "sim/cockpit/radios/nav2_obs_degm"}]},
+    {"name": "nav2_navaid_type", "label": "NAV2 received navaid type", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_type"}]},
+    {"name": "nav2_bearing_deg_mag", "label": "NAV2 indicated magnetic bearing", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_bearing_deg_mag"}]},
+    {"name": "nav2_relative_bearing_deg", "label": "NAV2 indicated relative bearing", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_relative_bearing_deg"}]},
+    {"name": "nav2_from_to", "label": "NAV2 TO FROM flag", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_flag_from_to_pilot"}, {"path": "sim/cockpit/radios/nav2_fromto"}]},
+    {"name": "nav2_horizontal_signal", "label": "NAV2 lateral signal valid", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_display_horizontal"}]},
+    {"name": "nav2_vertical_signal", "label": "NAV2 vertical signal valid", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_display_vertical"}]},
+    {"name": "nav2_glideslope_flag", "label": "NAV2 glideslope warning flag", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_flag_glideslope_mech"}, {"path": "sim/cockpit2/radios/indicators/nav2_flag_glideslope"}]},
+    {"name": "nav2_lateral_deviation_dots", "label": "NAV2 lateral CDI deflection", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_hdef_dots_pilot"}, {"path": "sim/cockpit/radios/nav2_hdef_dot"}]},
+    {"name": "nav2_vertical_deviation_dots", "label": "NAV2 glideslope deflection", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_vdef_dots_pilot"}, {"path": "sim/cockpit/radios/nav2_vdef_dot"}]},
+    {"name": "nav2_has_dme", "label": "NAV2 DME signal valid", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_has_dme"}, {"path": "sim/cockpit/radios/nav2_has_dme"}]},
+    {"name": "nav2_dme_distance_nm", "label": "NAV2 DME distance", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/nav2_dme_distance_nm"}, {"path": "sim/cockpit/radios/nav2_dme_dist_m"}]},
+
+    {"name": "adf1_power", "label": "ADF1 receiver power mode", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/adf1_power"}]},
+    {"name": "adf1_active_frequency_khz", "label": "ADF1 active frequency (kHz)", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/adf1_frequency_hz"}, {"path": "sim/cockpit/radios/adf1_freq_hz"}]},
+    {"name": "adf1_standby_frequency_khz", "label": "ADF1 standby frequency (kHz)", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/adf1_standby_frequency_hz"}, {"path": "sim/cockpit/radios/adf1_stdby_freq_hz"}]},
+    {"name": "adf1_card_heading_deg_mag", "label": "ADF1 card heading", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/adf1_card_heading_deg_mag_pilot"}]},
+    {"name": "adf1_bearing_deg_mag", "label": "ADF1 NDB indicated magnetic bearing", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/adf1_bearing_deg_mag"}]},
+    {"name": "adf1_relative_bearing_deg", "label": "ADF1 NDB relative bearing", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/adf1_relative_bearing_deg"}, {"path": "sim/cockpit/radios/adf1_dir_degt"}]},
+
+    {"name": "gps1_power", "label": "GPS1 receiver power", "required": false, "sources": [{"path": "sim/cockpit2/radios/actuators/gps_power"}]},
+    {"name": "gps1_course_deg_mag", "label": "GPS1 selected course", "required": false, "sources": [{"path": "sim/cockpit/radios/gps_course_degtm"}]},
+    {"name": "gps1_bearing_deg_mag", "label": "GPS1 indicated magnetic bearing", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/gps_bearing_deg_mag"}]},
+    {"name": "gps1_relative_bearing_deg", "label": "GPS1 indicated relative bearing", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/gps_relative_bearing_deg"}, {"path": "sim/cockpit/radios/gps_dir_degt"}]},
+    {"name": "gps1_from_to", "label": "GPS1 TO FROM flag", "required": false, "sources": [{"path": "sim/cockpit/radios/gps_fromto"}]},
+    {"name": "gps1_lateral_deviation_dots", "label": "GPS1 lateral CDI deflection", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/gps_hdef_dots_pilot"}, {"path": "sim/cockpit/radios/gps_hdef_dot"}]},
+    {"name": "gps1_vertical_deviation_dots", "label": "GPS1 vertical path deflection", "required": false, "sources": [{"path": "sim/cockpit/radios/gps_vdef_dot"}]},
+    {"name": "gps1_has_vertical_guidance", "label": "GPS1 vertical guidance available", "required": false, "sources": [{"path": "sim/cockpit/radios/gps_has_glideslope"}]},
+    {"name": "gps1_has_dme", "label": "GPS1 distance guidance valid", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/gps_has_dme"}]},
+    {"name": "gps1_distance_nm", "label": "GPS1 distance to destination", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/gps_dme_distance_nm"}, {"path": "sim/cockpit/radios/gps_dme_dist_m"}]},
+    {"name": "ils_outer_marker", "label": "ILS outer marker", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/over_outer_marker"}, {"path": "sim/cockpit/misc/over_outer_marker"}]},
+    {"name": "ils_middle_marker", "label": "ILS middle marker", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/over_middle_marker"}, {"path": "sim/cockpit/misc/over_middle_marker"}]},
+    {"name": "ils_inner_marker", "label": "ILS inner marker", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/over_inner_marker"}, {"path": "sim/cockpit/misc/over_inner_marker"}]},
+    {"name": "fms_target_altitude_ft", "label": "FMS flight plan target altitude", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/fms_fpta_pilot"}]},
+    {"name": "fms_vertical_path_angle_deg", "label": "FMS vertical path angle", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/fms_vpa_pilot"}]},
+    {"name": "fms_vertical_track_error_deg", "label": "FMS vertical track error", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/fms_vtk_pilot"}]},
+    {"name": "fms_distance_to_tod_nm", "label": "FMS distance to top of descent", "required": false, "sources": [{"path": "sim/cockpit2/radios/indicators/fms_distance_to_tod_pilot"}]}
+  ]
+}

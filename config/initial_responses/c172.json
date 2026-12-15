@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "profile_ids": ["xp11-default-c172sp-v1"],
+  "responses": [
+    {
+      "id": "response_power_loss_glide",
+      "version": 1,
+      "validation_status": "handwritten_candidate_pending_xplane_trial",
+      "kind": "control",
+      "when": "Airborne with measured loss of usable engine power making continued climb or altitude hold inappropriate. Use engine running/RPM/fuel flow and motion together, not a named injected fault.",
+      "do_not_use": "Electrical or oil warning alone with usable power, normal low-throttle descent, missing sensors, ground operation, or an appropriate glide response already progressing.",
+      "effect": "Suspend the mission and stabilize a straight glide using the aircraft's configured glide airspeed. Freeze current throttle rather than repeatedly demanding climb power; preserve remaining thrust.",
+      "exit": "LLM may keep or revise the response. Recovery needs fresh system evidence and pilot authorization before resuming the suspended mission.",
+      "notice": {
+        "en": "Power loss suspected. An initial glide response has been submitted; I am assessing the situation.",
+        "zh": "疑似动力丧失，已提交初步滑翔处置，正在进一步评估。"
+      },
+      "skills": [
+        {"skill": "heading_hold", "params": {"heading_deg": {"from": "latest.heading_magnetic_deg"}}},
+        {"skill": "glide_airspeed", "params": {"airspeed_kts": {"from": "control.controller.glide_kts"}}},
+        {"skill": "throttle_hold", "params": {"ratio": {"from": "latest.throttle_cmd"}}}
+      ]
+    },
+    {
+      "id": "response_lateral_stabilize",
+      "version": 1,
+      "validation_status": "handwritten_candidate_pending_xplane_trial",
+      "kind": "control",
+      "when": "Sustained unintended turning or bank divergence conflicts with the task, while current vertical and power control remain appropriate. Holding current magnetic heading is a suitable first response.",
+      "do_not_use": "An intentional commanded turn, normal settling after a heading change, power loss requiring a different vertical objective, or evidence that the native AP cannot control the aircraft.",
+      "effect": "Pause further mission transitions and command the current heading, retaining the current vertical, power and configuration skills.",
+      "exit": "LLM evaluates bank/heading feedback and chooses whether to retain, revise or seek pilot help. Do not automatically resume the mission.",
+      "notice": {
+        "en": "Unintended turning suspected. An initial heading-stabilization response has been submitted; I am checking the response.",
+        "zh": "疑似出现非预期偏转，已提交初步航向稳定处置，正在检查反馈。"
+      },
+      "inherit_current_skills": true,
+      "skills": [
+        {"skill": "heading_hold", "params": {"heading_deg": {"from": "latest.heading_magnetic_deg"}}}
+      ]
+    },
+    {
+      "id": "response_flap_hold",
+      "version": 1,
+      "validation_status": "handwritten_candidate_pending_xplane_trial",
+      "kind": "control",
+      "when": "A requested flap movement has persistently failed to follow the command after allowing actuator travel, with credible actual-position readback. Current lateral, vertical and power control can be retained while assessing the configuration problem.",
+      "do_not_use": "No flap change requested, normal flap transit, missing actual position, or a flight-control problem requiring a different response. This does not repair an actuator or establish a safe approach configuration.",
+      "effect": "Pause mission transitions and set the flap request to its measured actual position. Preserve current flight-control skills while the LLM reassesses configuration-dependent goals.",
+      "exit": "LLM uses commanded versus actual position to revise the task or request pilot action. Do not assume the fault is repaired or continue configuration-dependent stages automatically.",
+      "notice": {
+        "en": "Flap response appears inconsistent. I have submitted a hold at the measured position and am reassessing the plan.",
+        "zh": "襟翼反馈疑似不一致，已提交保持实测位置的请求，正在重新评估计划。"
+      },
+      "inherit_current_skills": true,
+      "skills": [
+        {"skill": "set_flaps", "params": {"ratio": {"from": "latest.actual_flap_ratio"}}}
+      ]
+    },
+    {
+      "id": "response_systems_alert",
+      "version": 1,
+      "validation_status": "handwritten_candidate_pending_xplane_trial",
+      "kind": "notify",
+      "when": "A new unresolved system warning, such as electrical supply or oil pressure, needs prompt pilot attention and reasoning, but no available initial control response is justified by measured evidence.",
+      "do_not_use": "An unchanged already assessed warning, expected normal indications or missing data alone. If measured power loss makes the current objective infeasible, consider the glide response instead.",
+      "effect": "Notify the pilot now and request LLM assessment; do not change aircraft controls or claim to repair the system.",
+      "exit": "LLM explains the indication and chooses a supported intervention or pilot recommendation.",
+      "notice": {
+        "en": "A new system warning needs attention. I am assessing it; no automatic control change has been made.",
+        "zh": "检测到需要关注的新系统告警，正在评估，暂未修改操控。"
+      }
+    }
+  ]
+}

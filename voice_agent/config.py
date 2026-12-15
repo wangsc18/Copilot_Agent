@@ -15,7 +15,8 @@ class VoiceConfig:
     ui_language: str = "zh"
     voice_reply_language: str = "auto"
     ptt_key: str = "f11"
-    sample_rate_hz: int = 24000
+    sample_rate_hz: int = 16000
+    tts_sample_rate_hz: int = 24000
     frame_ms: int = 20
     vad_silence_ms: int = 450
     input_device_index: int = -1
@@ -39,7 +40,8 @@ class VoiceConfig:
         ui_language = _normalize_language(os.getenv("VOICE_UI_LANGUAGE"), default="zh")
         voice_reply_language = _normalize_language(os.getenv("VOICE_REPLY_LANGUAGE"), default="auto")
         ptt_key = _normalize_ptt_key(os.getenv("VOICE_PTT_KEY"))
-        sample_rate_hz = _to_int(os.getenv("VOICE_SAMPLE_RATE_HZ"), default=24000)
+        sample_rate_hz = _to_int(os.getenv("VOICE_SAMPLE_RATE_HZ"), default=16000)
+        tts_sample_rate_hz = _to_int(os.getenv("VOICE_TTS_SAMPLE_RATE_HZ"), default=24000)
         frame_ms = _to_int(os.getenv("VOICE_FRAME_MS"), default=20)
         vad_silence_ms = _to_int(os.getenv("VOICE_VAD_SILENCE_MS"), default=450)
         input_device_index = _to_int(os.getenv("VOICE_INPUT_DEVICE_INDEX"), default=-1)
@@ -65,6 +67,7 @@ class VoiceConfig:
             voice_reply_language=voice_reply_language,
             ptt_key=ptt_key,
             sample_rate_hz=sample_rate_hz,
+            tts_sample_rate_hz=tts_sample_rate_hz,
             frame_ms=frame_ms,
             vad_silence_ms=vad_silence_ms,
             input_device_index=input_device_index,

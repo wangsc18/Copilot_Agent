@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__SESSION__ | Session Review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#fafbf9;color:#21313e;font:15px/1.6 Arial,sans-serif;letter-spacing:0}
+main{max-width:1280px;margin:auto;padding:28px}h1{font-size:26px;margin:0;overflow-wrap:anywhere}h2{font-size:20px;margin:0 0 12px}
+p{margin:6px 0}header,section{padding:18px 0;border-bottom:1px solid #d2dbe0}.muted{color:#566b79}.stats{display:flex;gap:24px;flex-wrap:wrap;margin-top:16px}
+.stats strong{font-size:24px;display:block}img{width:100%;height:auto;display:block}label{display:block}input[type=range]{width:100%;accent-color:#167d78}
+input[type=number],select{padding:8px;border:1px solid #a3b3be;border-radius:4px;font:inherit;background:white;max-width:100%}
+.controls{display:flex;gap:20px;align-items:end;flex-wrap:wrap}.controls>label:first-child{flex:1;min-width:220px}
+.summaries{display:grid;grid-template-columns:1fr 1fr;gap:24px}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#eef3f5;padding:16px;font:14px/1.8 Consolas,monospace;border-left:3px solid #167d78}
+.status{font-weight:bold;color:#146c67}table{border-collapse:collapse;width:100%;font-size:14px}td,th{padding:8px 12px;text-align:left;border-bottom:1px solid #dce3e6;vertical-align:top}
+details{margin-top:12px}summary{cursor:pointer}a{color:#146c67}#errors{color:#a33827}ul{padding-left:20px}.scroll{overflow-x:auto}
+@media(max-width:700px){main{padding:16px}.summaries{grid-template-columns:1fr}h1{font-size:21px}.stats{gap:16px}td,th{padding:7px}}
+</style>
+<main>
+<header><p class="muted">OFFLINE REPLAY / VISUAL POSE ONLY</p><h1>__SESSION__</h1>
+<p>Recorded DA42 position and attitude. Geometric altitude and acquisition-time rate estimates.</p><div id="stats" class="stats"></div></header>
+<section><h2>Trajectory and Motion Timeline</h2><img src="trajectory.png" alt="Geometric altitude, estimated vertical rate, roll, pitch and motion labels over session time"></section>
+<section><h2>Summary Review</h2><div class="controls">
+<label>Session elapsed time <input id="position" type="range" min="0" step="1" value="0"></label>
+<label>Seconds <input id="seconds" type="number" min="0" step="1" value="0"></label>
+<label>Example <select id="examples"><option value="">Select a window</option></select></label>
+</div><p id="stamp" class="status"></p><div class="summaries"><div><h3>Recent 10 s</h3><pre id="short"></pre></div><div><h3>Recent 30 s</h3><pre id="long"></pre></div></div>
+<details><summary>Structured summary</summary><pre id="json"></pre></details></section>
+<section><h2>Recording Quality</h2><p id="quality"></p><p id="errors"></p><div class="scroll"><table><thead><tr><th>Time (s)</th><th>Segment boundary</th><th>Gap (s)</th><th>Position change (m)</th></tr></thead><tbody id="boundaries"></tbody></table></div>
+<details><summary>Scope and limitations</summary><ul id="limitations"></ul></details></section>
+<section><h2>Evidence Files</h2><a href="trajectory.csv">Trajectory CSV</a> &nbsp; <a href="summaries.jsonl">Summary JSONL</a> &nbsp; <a href="channel_quality.csv">Channel quality CSV</a> &nbsp; <a href="analysis.json">Analysis JSON</a></section>
+</main>
+<script type="application/json" id="data">__DATA__</script>
+<script>
+const {report:r,rows}=JSON.parse(document.getElementById('data').textContent);
+const $=id=>document.getElementById(id), duration=r.duration_s;
+for(const [value,label] of [[(duration/60).toFixed(1),'Recorded minutes'],[r.state_rows.toLocaleString(),'State rows'],[r.summary_rows.toLocaleString(),'Summary frames'],[r.continuous_segments,'Continuous segments']]){
+ const item=document.createElement('div'),strong=document.createElement('strong');strong.textContent=value;item.append(strong,document.createTextNode(label));$('stats').append(item);
+}
+$('position').max=rows.length-1;$('seconds').max=rows.at(-1).t_s;
+function show(i){
+ const row=rows[i];$('position').value=i;$('seconds').value=row.t_s.toFixed(1);
+ $('stamp').textContent=`T+ ${row.t_s.toFixed(1)} s | Segment ${row.segment} | ${row.motion} / ${row.vertical_motion} / ${row.turn} / ${row.bank}`;
+ $('short').textContent=row.summaries['10'].token;$('long').textContent=row.summaries['30'].token;
+ $('json').textContent=JSON.stringify(row,null,2);
+}
+$('position').addEventListener('input',e=>show(Number(e.target.value)));
+$('seconds').addEventListener('change',e=>{let t=Number(e.target.value),i=rows.findIndex(row=>row.t_s>=t);show(i<0?rows.length-1:i)});
+function addExample(label,score){let best=-Infinity,index=0;rows.forEach((row,i)=>{const n=score(row);if(n>best){best=n;index=i}});const opt=document.createElement('option');opt.value=index;opt.textContent=`${label} (${rows[index].t_s.toFixed(1)} s)`;$('examples').append(opt)}
+addExample('Largest 10 s climb',row=>row.summaries['10'].trend?.delta_altitude_ft??-Infinity);
+addExample('Largest 10 s descent',row=>-(row.summaries['10'].trend?.delta_altitude_ft??Infinity));
+addExample('Largest bank',row=>Math.abs(row.summaries['10'].current.roll_deg));
+addExample('Largest heading change',row=>Math.abs(row.summaries['10'].window_metrics.delta_heading_deg??0));
+$('examples').addEventListener('change',e=>{if(e.target.value!=='')show(Number(e.target.value))});
+$('quality').textContent=`State interval median: ${(r.median_state_interval_s*1000).toFixed(1)} ms. Changing pilot-control channels: ${r.changing_control_channels.length}. Heading-wrap crossings handled: ${r.heading_wrap_crossings}.`;
+$('errors').textContent='Unavailable: indicated airspeed, pilot controls, cockpit navigation and reliable ground-contact flags. Motion labels are not validated flight-phase labels.';
+for(const b of r.boundaries){const tr=document.createElement('tr');for(const v of [b.t_s.toFixed(2),b.reason,b.gap_s?.toFixed(3)??'',b.distance_m?.toFixed(1)??'']){const td=document.createElement('td');td.textContent=v;tr.append(td)}$('boundaries').append(tr)}
+for(const text of r.limitations){const li=document.createElement('li');li.textContent=text;$('limitations').append(li)}
+show(Math.min(rows.length-1,Math.floor(rows.length/2)));
+</script>
+</html>

@@ -1,0 +1,20 @@
+services:
+  annotator:
+    build: .
+    ports:
+      - "127.0.0.1:8765:8765"
+    environment:
+      ANNOTATOR_MAX_UPLOAD_GB: "20"
+    volumes:
+      - ./data:/opt/annotator/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped

@@ -1,0 +1,4 @@
+data/
+vendor/
+outputs/
+__pycache__/

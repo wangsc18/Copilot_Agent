@@ -1,0 +1,195 @@
+{
+  "profile_id": "xp11-default-c172sp-v1",
+  "aircraft_name": "X-Plane 11 Default Cessna 172SP",
+  "allowed_phases": ["initial_climb", "cruise"],
+  "min_airspeed_kts": 55.0,
+  "max_airspeed_kts": 155.0,
+  "normal_max_bank_deg": 20.0,
+  "protection_bank_deg": 30.0,
+  "min_pitch_deg": -10.0,
+  "max_pitch_deg": 12.0,
+  "max_vertical_speed_fpm": 1200.0,
+  "climb_airspeed_kts": 75.0,
+  "descent_airspeed_kts": 95.0,
+  "cruise_throttle": 0.55,
+  "climb_throttle": 0.85,
+  "descent_throttle": 0.35,
+  "heading_tolerance_deg": 3.0,
+  "altitude_tolerance_ft": 100.0,
+  "airspeed_tolerance_kts": 5.0,
+  "stable_for_s": 5.0,
+  "max_step_timeout_s": 120.0,
+  "max_plan_steps": 6,
+  "max_plan_state_age_s": 3.0,
+  "reactive_policy": {
+    "tuning_id": "xp11-default-c172sp-reactive-v1",
+    "axis_output_limits": {
+      "set_pitch_cmd": {"minimum": -0.2, "maximum": 0.2},
+      "set_roll_cmd": {"minimum": -0.3, "maximum": 0.3},
+      "set_rudder_cmd": {"minimum": -0.3, "maximum": 0.3},
+      "set_throttle": {"minimum": 0.0, "maximum": 1.0},
+      "set_speedbrake": {"minimum": 0.0, "maximum": 1.0},
+      "set_flaps": {"minimum": 0.0, "maximum": 1.0}
+    },
+    "axis_slew_limits_per_s": {
+      "set_pitch_cmd": 0.12,
+      "set_roll_cmd": 0.18,
+      "set_rudder_cmd": 0.18,
+      "set_throttle": 0.3,
+      "set_speedbrake": 0.5,
+      "set_flaps": 0.2
+    },
+    "axis_gain_limits": {
+      "set_pitch_cmd": {
+        "kp": {"minimum": -0.03, "maximum": 0.08},
+        "ki": {"minimum": 0.0, "maximum": 0.0},
+        "kd": {"minimum": 0.0, "maximum": 0.0}
+      },
+      "set_roll_cmd": {
+        "kp": {"minimum": -0.1, "maximum": 0.1},
+        "ki": {"minimum": 0.0, "maximum": 0.0},
+        "kd": {"minimum": 0.0, "maximum": 0.0}
+      },
+      "set_rudder_cmd": {
+        "kp": {"minimum": -0.1, "maximum": 0.1},
+        "ki": {"minimum": 0.0, "maximum": 0.0},
+        "kd": {"minimum": 0.0, "maximum": 0.0}
+      },
+      "set_throttle": {
+        "kp": {"minimum": -0.1, "maximum": 0.1},
+        "ki": {"minimum": 0.0, "maximum": 0.1},
+        "kd": {"minimum": 0.0, "maximum": 0.0}
+      },
+      "set_speedbrake": {
+        "kp": {"minimum": -0.1, "maximum": 0.1},
+        "ki": {"minimum": 0.0, "maximum": 0.1},
+        "kd": {"minimum": 0.0, "maximum": 0.0}
+      },
+      "set_flaps": {
+        "kp": {"minimum": -0.1, "maximum": 0.1},
+        "ki": {"minimum": 0.0, "maximum": 0.1},
+        "kd": {"minimum": 0.0, "maximum": 0.0}
+      }
+    },
+    "feedback_pair_gain_limits": {
+      "set_pitch_cmd": {
+        "airspeed_kts": {
+          "kp": {"minimum": -0.03, "maximum": 0.0, "exclusive_maximum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        },
+        "pitch_deg": {
+          "kp": {"minimum": 0.0, "maximum": 0.08, "exclusive_minimum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        },
+        "vertical_speed_fpm": {
+          "kp": {"minimum": 0.0, "maximum": 0.0005, "exclusive_minimum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        }
+      },
+      "set_roll_cmd": {
+        "roll_deg": {
+          "kp": {"minimum": 0.0, "maximum": 0.1, "exclusive_minimum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        },
+        "heading_true_deg": {
+          "kp": {"minimum": 0.0, "maximum": 0.02, "exclusive_minimum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        }
+      },
+      "set_rudder_cmd": {
+        "heading_true_deg": {
+          "kp": {"minimum": 0.0, "maximum": 0.01, "exclusive_minimum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        }
+      },
+      "set_throttle": {
+        "airspeed_kts": {
+          "kp": {"minimum": 0.0, "maximum": 0.08},
+          "ki": {"minimum": 0.0, "maximum": 0.1},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        },
+        "ground_speed_kts": {
+          "kp": {"minimum": 0.0, "maximum": 0.08, "exclusive_minimum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        },
+        "vertical_speed_fpm": {
+          "kp": {"minimum": 0.0, "maximum": 0.001, "exclusive_minimum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        }
+      },
+      "set_speedbrake": {
+        "airspeed_kts": {
+          "kp": {"minimum": -0.08, "maximum": 0.0, "exclusive_maximum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        },
+        "ground_speed_kts": {
+          "kp": {"minimum": -0.08, "maximum": 0.0, "exclusive_maximum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        }
+      },
+      "set_flaps": {
+        "airspeed_kts": {
+          "kp": {"minimum": 0.0, "maximum": 0.05, "exclusive_minimum": true},
+          "ki": {"minimum": 0.0, "maximum": 0.0},
+          "kd": {"minimum": 0.0, "maximum": 0.0}
+        }
+      }
+    },
+    "default_deadbands_by_state": {
+      "altitude_ft": 5.0,
+      "altitude_msl_m": 1.5,
+      "airspeed_kts": 1.0,
+      "ground_speed_kts": 0.5,
+      "vertical_speed_fpm": 25.0,
+      "pitch_deg": 0.25,
+      "roll_deg": 0.25,
+      "heading_true_deg": 0.5,
+      "gear_ratio": 0.01,
+      "throttle_cmd": 0.01,
+      "throttle_used_ratio": 0.01,
+      "flaps_ratio": 0.01,
+      "speedbrake_ratio": 0.01,
+      "park_brake_ratio": 0.01,
+      "left_brake_ratio": 0.01,
+      "right_brake_ratio": 0.01,
+      "radio_altitude_ft": 5.0,
+      "on_ground_any": 0.01
+    },
+    "target_limits_by_state": {
+      "altitude_ft": {"minimum": -1500.0, "maximum": 20000.0},
+      "altitude_msl_m": {"minimum": -500.0, "maximum": 6100.0},
+      "airspeed_kts": {"minimum": 55.0, "maximum": 155.0},
+      "ground_speed_kts": {"minimum": 0.0, "maximum": 160.0},
+      "vertical_speed_fpm": {"minimum": -1200.0, "maximum": 1200.0},
+      "pitch_deg": {"minimum": -10.0, "maximum": 12.0},
+      "roll_deg": {"minimum": -30.0, "maximum": 30.0},
+      "heading_true_deg": {"minimum": 0.0, "maximum": 360.0},
+      "gear_ratio": {"minimum": 0.0, "maximum": 1.0},
+      "throttle_cmd": {"minimum": 0.0, "maximum": 1.0},
+      "throttle_used_ratio": {"minimum": 0.0, "maximum": 1.0},
+      "flaps_ratio": {"minimum": 0.0, "maximum": 1.0},
+      "speedbrake_ratio": {"minimum": 0.0, "maximum": 1.0},
+      "park_brake_ratio": {"minimum": 0.0, "maximum": 1.0},
+      "left_brake_ratio": {"minimum": 0.0, "maximum": 1.0},
+      "right_brake_ratio": {"minimum": 0.0, "maximum": 1.0},
+      "radio_altitude_ft": {"minimum": -1500.0, "maximum": 20000.0},
+      "on_ground_any": {"minimum": 0.0, "maximum": 1.0}
+    },
+    "allow_unlisted_feedback_pairs": false,
+    "require_feedback_or_neutral_primary_until": true,
+    "max_policy_stages": 8,
+    "max_stage_ticks": 1200,
+    "max_conditions_per_stage": 8,
+    "max_state_age_s": 1.0
+  }
+}

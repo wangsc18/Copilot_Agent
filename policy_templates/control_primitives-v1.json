@@ -1,0 +1,234 @@
+{
+  "schema_version": 1,
+  "registry_id": "control-primitives-v1",
+  "tuning_compatibility": {
+    "xp11-default-c172sp-reactive-v1": {
+      "aircraft_icao": ["C172"]
+    }
+  },
+  "templates": [
+    {
+      "template_id": "accelerate_to_airspeed",
+      "version": 1,
+      "owned_channels": ["set_roll_cmd", "set_throttle", "parkbrake"],
+      "parameters": {
+        "target_airspeed_kts": {"type": "number", "minimum": 55.0, "maximum": 155.0}
+      },
+      "policy": {
+        "schema_version": 2,
+        "tick_hz": 10,
+        "name": "accelerate_to_airspeed",
+        "baseline": {"$calibration": "baseline"},
+        "stages": [
+          {
+            "name": "accelerate",
+            "controls": {
+              "set_roll_cmd": {"kind": "feedback", "state": "roll_deg", "target": 0.0, "kp": {"$calibration": "roll_kp"}, "min": -0.2, "max": 0.2},
+              "set_throttle": {"kind": "feedback", "state": "airspeed_kts", "target": {"$slot": "target_airspeed_kts"}, "kp": {"$calibration": "throttle_kp"}, "min": 0.0, "max": 1.0},
+              "parkbrake": {"$calibration": "parkbrake"}
+            },
+            "until": {"mode": "all", "conditions": [{"state": "airspeed_kts", "op": "gte", "value": {"$slot": "target_airspeed_kts"}, "stable_ticks": {"$calibration": "stable_ticks"}}]},
+            "timeout_ticks": {"$calibration": "timeout_ticks"}
+          }
+        ],
+        "on_complete": {"$calibration": "on_complete"},
+        "on_timeout": {"$calibration": "on_timeout"}
+      }
+    },
+    {
+      "template_id": "climb_to_altitude_at_airspeed",
+      "version": 1,
+      "owned_channels": ["set_pitch_cmd", "set_roll_cmd", "set_throttle"],
+      "parameters": {
+        "target_altitude_ft": {"type": "number", "minimum": -1500.0, "maximum": 20000.0},
+        "target_airspeed_kts": {"type": "number", "minimum": 55.0, "maximum": 155.0}
+      },
+      "policy": {
+        "schema_version": 2,
+        "tick_hz": 10,
+        "name": "climb_to_altitude_at_airspeed",
+        "baseline": {"$calibration": "baseline"},
+        "stages": [
+          {
+            "name": "climb",
+            "controls": {
+              "set_pitch_cmd": {"kind": "feedback", "state": "airspeed_kts", "target": {"$slot": "target_airspeed_kts"}, "kp": {"$calibration": "pitch_airspeed_kp"}, "bias": {"$calibration": "pitch_bias"}, "min": -0.15, "max": 0.15},
+              "set_roll_cmd": {"kind": "feedback", "state": "roll_deg", "target": 0.0, "kp": {"$calibration": "roll_kp"}, "min": -0.2, "max": 0.2},
+              "set_throttle": {"$calibration": "throttle"}
+            },
+            "until": {"mode": "all", "conditions": [{"state": "altitude_ft", "op": "gte", "value": {"$slot": "target_altitude_ft"}, "stable_ticks": {"$calibration": "stable_ticks"}}]},
+            "timeout_ticks": {"$calibration": "timeout_ticks"}
+          }
+        ],
+        "on_complete": {"$calibration": "on_complete"},
+        "on_timeout": {"$calibration": "on_timeout"}
+      }
+    },
+    {
+      "template_id": "descend_to_altitude_at_airspeed",
+      "version": 1,
+      "owned_channels": ["set_pitch_cmd", "set_roll_cmd", "set_throttle"],
+      "parameters": {
+        "target_altitude_ft": {"type": "number", "minimum": -1500.0, "maximum": 20000.0},
+        "target_airspeed_kts": {"type": "number", "minimum": 55.0, "maximum": 155.0}
+      },
+      "policy": {
+        "schema_version": 2,
+        "tick_hz": 10,
+        "name": "descend_to_altitude_at_airspeed",
+        "baseline": {"$calibration": "baseline"},
+        "stages": [
+          {
+            "name": "descend",
+            "controls": {
+              "set_pitch_cmd": {"kind": "feedback", "state": "airspeed_kts", "target": {"$slot": "target_airspeed_kts"}, "kp": {"$calibration": "pitch_airspeed_kp"}, "bias": {"$calibration": "pitch_bias"}, "min": -0.15, "max": 0.15},
+              "set_roll_cmd": {"kind": "feedback", "state": "roll_deg", "target": 0.0, "kp": {"$calibration": "roll_kp"}, "min": -0.2, "max": 0.2},
+              "set_throttle": {"$calibration": "throttle"}
+            },
+            "until": {"mode": "all", "conditions": [{"state": "altitude_ft", "op": "lte", "value": {"$slot": "target_altitude_ft"}, "stable_ticks": {"$calibration": "stable_ticks"}}]},
+            "timeout_ticks": {"$calibration": "timeout_ticks"}
+          }
+        ],
+        "on_complete": {"$calibration": "on_complete"},
+        "on_timeout": {"$calibration": "on_timeout"}
+      }
+    },
+    {
+      "template_id": "level_off",
+      "version": 1,
+      "owned_channels": ["set_pitch_cmd", "set_roll_cmd", "set_throttle"],
+      "parameters": {
+        "target_airspeed_kts": {"type": "number", "minimum": 55.0, "maximum": 155.0}
+      },
+      "policy": {
+        "schema_version": 2,
+        "tick_hz": 10,
+        "name": "level_off",
+        "baseline": {"$calibration": "baseline"},
+        "stages": [
+          {
+            "name": "arrest_vertical_speed",
+            "controls": {
+              "set_pitch_cmd": {"kind": "feedback", "state": "vertical_speed_fpm", "target": 0.0, "kp": {"$calibration": "pitch_vs_kp"}, "min": -0.15, "max": 0.15},
+              "set_roll_cmd": {"kind": "feedback", "state": "roll_deg", "target": 0.0, "kp": {"$calibration": "roll_kp"}, "min": -0.2, "max": 0.2},
+              "set_throttle": {"kind": "feedback", "state": "airspeed_kts", "target": {"$slot": "target_airspeed_kts"}, "kp": {"$calibration": "throttle_kp"}, "min": 0.0, "max": 1.0}
+            },
+            "until": {"mode": "all", "conditions": [{"state": "vertical_speed_fpm", "op": "within", "value": 0.0, "tolerance": {"$calibration": "vs_tolerance_fpm"}, "stable_ticks": {"$calibration": "stable_ticks"}}]},
+            "timeout_ticks": {"$calibration": "timeout_ticks"}
+          }
+        ],
+        "on_complete": {"$calibration": "on_complete"},
+        "on_timeout": {"$calibration": "on_timeout"}
+      }
+    },
+    {
+      "template_id": "hold_vertical_speed",
+      "version": 1,
+      "owned_channels": ["set_pitch_cmd", "set_roll_cmd", "set_throttle"],
+      "parameters": {
+        "target_vertical_speed_fpm": {"type": "number", "minimum": -1200.0, "maximum": 1200.0},
+        "target_airspeed_kts": {"type": "number", "minimum": 55.0, "maximum": 155.0},
+        "duration_s": {"type": "number", "minimum": 0.1, "maximum": 120.0}
+      },
+      "policy": {
+        "schema_version": 2,
+        "tick_hz": 10,
+        "name": "hold_vertical_speed",
+        "baseline": {"$calibration": "baseline"},
+        "stages": [
+          {
+            "name": "hold_vertical_speed",
+            "controls": {
+              "set_pitch_cmd": {"kind": "feedback", "state": "vertical_speed_fpm", "target": {"$slot": "target_vertical_speed_fpm"}, "kp": {"$calibration": "pitch_vs_kp"}, "min": -0.15, "max": 0.15},
+              "set_roll_cmd": {"kind": "feedback", "state": "roll_deg", "target": 0.0, "kp": {"$calibration": "roll_kp"}, "min": -0.2, "max": 0.2},
+              "set_throttle": {"kind": "feedback", "state": "airspeed_kts", "target": {"$slot": "target_airspeed_kts"}, "kp": {"$calibration": "throttle_kp"}, "min": 0.0, "max": 1.0}
+            },
+            "duration_ticks": {"$ticks": "duration_s"}
+          }
+        ],
+        "on_complete": {"$calibration": "on_complete"},
+        "on_timeout": {"$calibration": "on_timeout"}
+      }
+    },
+    {
+      "template_id": "hold_wings_level",
+      "version": 1,
+      "owned_channels": ["set_roll_cmd"],
+      "parameters": {
+        "duration_s": {"type": "number", "minimum": 0.1, "maximum": 120.0}
+      },
+      "policy": {
+        "schema_version": 2,
+        "tick_hz": 10,
+        "name": "hold_wings_level",
+        "baseline": {"$calibration": "baseline"},
+        "stages": [{"name": "hold_wings_level", "controls": {"set_roll_cmd": {"kind": "feedback", "state": "roll_deg", "target": 0.0, "kp": {"$calibration": "roll_kp"}, "min": -0.2, "max": 0.2}}, "duration_ticks": {"$ticks": "duration_s"}}],
+        "on_complete": {"$calibration": "on_complete"},
+        "on_timeout": {"$calibration": "on_timeout"}
+      }
+    },
+    {
+      "template_id": "track_heading",
+      "version": 1,
+      "owned_channels": ["set_roll_cmd"],
+      "parameters": {
+        "target_heading_deg": {"type": "number", "minimum": 0.0, "maximum": 360.0}
+      },
+      "policy": {
+        "schema_version": 2,
+        "tick_hz": 10,
+        "name": "track_heading",
+        "baseline": {"$calibration": "baseline"},
+        "stages": [
+          {
+            "name": "track_heading",
+            "controls": {"set_roll_cmd": {"kind": "feedback", "state": "heading_true_deg", "target": {"$slot": "target_heading_deg"}, "kp": {"$calibration": "heading_roll_kp"}, "min": -0.2, "max": 0.2, "error_mode": "circular_deg"}},
+            "until": {"mode": "all", "conditions": [{"state": "heading_true_deg", "op": "within", "value": {"$slot": "target_heading_deg"}, "tolerance": {"$calibration": "heading_tolerance_deg"}, "stable_ticks": {"$calibration": "stable_ticks"}}]},
+            "timeout_ticks": {"$calibration": "timeout_ticks"}
+          }
+        ],
+        "on_complete": {"$calibration": "on_complete"},
+        "on_timeout": {"$calibration": "on_timeout"}
+      }
+    },
+    {
+      "template_id": "hold_airspeed",
+      "version": 1,
+      "owned_channels": ["set_roll_cmd", "set_throttle"],
+      "parameters": {
+        "target_airspeed_kts": {"type": "number", "minimum": 55.0, "maximum": 155.0},
+        "duration_s": {"type": "number", "minimum": 0.1, "maximum": 120.0}
+      },
+      "policy": {
+        "schema_version": 2,
+        "tick_hz": 10,
+        "name": "hold_airspeed",
+        "baseline": {"$calibration": "baseline"},
+        "stages": [
+          {
+            "name": "hold_airspeed",
+            "controls": {
+              "set_roll_cmd": {"kind": "feedback", "state": "roll_deg", "target": 0.0, "kp": {"$calibration": "roll_kp"}, "min": -0.2, "max": 0.2},
+              "set_throttle": {"kind": "feedback", "state": "airspeed_kts", "target": {"$slot": "target_airspeed_kts"}, "kp": {"$calibration": "throttle_kp"}, "min": 0.0, "max": 1.0}
+            },
+            "duration_ticks": {"$ticks": "duration_s"}
+          }
+        ],
+        "on_complete": {"$calibration": "on_complete"},
+        "on_timeout": {"$calibration": "on_timeout"}
+      }
+    }
+  ],
+  "calibrations": {
+    "xp11-default-c172sp-reactive-v1": {
+      "accelerate_to_airspeed": {"baseline": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "roll_kp": 0.025, "throttle_kp": 0.02, "parkbrake": 0, "stable_ticks": 5, "timeout_ticks": 1200, "on_complete": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "on_timeout": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1, 0]},
+      "climb_to_altitude_at_airspeed": {"baseline": [0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 1, 0], "pitch_airspeed_kp": -0.012, "pitch_bias": 0.04, "roll_kp": 0.025, "throttle": 0.85, "stable_ticks": 3, "timeout_ticks": 1200, "on_complete": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "on_timeout": [0.0, 0.0, 0.0, 0.35, 0.0, 0.0, 1, 0]},
+      "descend_to_altitude_at_airspeed": {"baseline": [0.0, 0.0, 0.0, 0.35, 0.0, 0.0, 1, 0], "pitch_airspeed_kp": -0.012, "pitch_bias": -0.03, "roll_kp": 0.025, "throttle": 0.35, "stable_ticks": 3, "timeout_ticks": 1200, "on_complete": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "on_timeout": [0.0, 0.0, 0.0, 0.35, 0.0, 0.0, 1, 0]},
+      "level_off": {"baseline": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "pitch_vs_kp": 0.0002, "roll_kp": 0.025, "throttle_kp": 0.015, "vs_tolerance_fpm": 75.0, "stable_ticks": 10, "timeout_ticks": 300, "on_complete": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "on_timeout": [0.0, 0.0, 0.0, 0.45, 0.0, 0.0, 1, 0]},
+      "hold_vertical_speed": {"baseline": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "pitch_vs_kp": 0.0002, "roll_kp": 0.025, "throttle_kp": 0.015, "on_complete": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "on_timeout": [0.0, 0.0, 0.0, 0.45, 0.0, 0.0, 1, 0]},
+      "hold_wings_level": {"baseline": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "roll_kp": 0.025, "on_complete": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "on_timeout": [0.0, 0.0, 0.0, 0.45, 0.0, 0.0, 1, 0]},
+      "track_heading": {"baseline": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "heading_roll_kp": 0.01, "heading_tolerance_deg": 3.0, "stable_ticks": 10, "timeout_ticks": 600, "on_complete": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "on_timeout": [0.0, 0.0, 0.0, 0.45, 0.0, 0.0, 1, 0]},
+      "hold_airspeed": {"baseline": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "roll_kp": 0.025, "throttle_kp": 0.015, "on_complete": [0.0, 0.0, 0.0, 0.55, 0.0, 0.0, 1, 0], "on_timeout": [0.0, 0.0, 0.0, 0.45, 0.0, 0.0, 1, 0]}
+    }
+  }
+}

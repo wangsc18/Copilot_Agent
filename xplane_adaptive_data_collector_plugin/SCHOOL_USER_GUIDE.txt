@@ -1,0 +1,83 @@
+Co-Pilot 自适应数据采集插件 v0.5.0 - 航校端快速使用说明
+======================================================
+
+一、安装或更新
+
+1. 完整解压收到的 ZIP，不要单独复制 EXE。
+2. 完全关闭 X-Plane。
+3. 双击 CoPilotCollectorManager.exe，选择包含 X-Plane.exe 的 X-Plane 11 根目录。
+4. 首次安装填写稳定的英文标识：site_id、station_id、hardware_profile_id。
+5. 点击“安装 / 更新”，看到“安装成功”后再启动 X-Plane。
+6. 在插件面板点击 Microphone...，选择实际使用的麦克风并点击 Save selection。
+7. 点击 Test microphone (5 s)，说话时观察实时音量条和 dBFS 数值；测试不影响遥测采集。
+
+插件会保存完整的 Windows 麦克风 endpoint ID；安装器保留现有选择并部署本地 FFmpeg 转码器。默认视频采用
+X-Plane 原生录像，再在后台压缩为 MP4。安装器只在 backend=xplane_avi 时备份并设置
+X-Plane.prf：_movie_dx=960、_movie_framerate=10、_time_compression=1。
+如需恢复原来的 X-Plane 录像设置，请关闭 X-Plane 后点击管理器中的一键还原按钮。
+
+二、2 分钟安装初测
+
+1. 启动 X-Plane 并加载实际训练机型。
+2. 打开 Co-Pilot Adaptive Data Collector 面板，选择 Survey 模式。
+3. 可以先开始 Session，再按需要勾选 Record Audio / Record Video。
+   Auto collect、Record Audio、Record Video 独立记忆，下次进入训练时沿用各自设置。
+   取消音视频勾选影响后续 Session；当前已经开启的录制仍在 Session End 时结束。
+4. 连续测试 2 分钟：转动视角、改变仪表、操作常用输入并完成一次事件开始/结束。
+5. 在开始、中间和结束附近对着所选麦克风说几句容易辨认的话。
+6. 点击 Stop Session。遥测此时已经停止，但视频可能仍显示 PROCESSING。
+7. 也可以正常退出 X-Plane，插件会自动补齐 Session End，并由独立后台程序完成视频压缩。
+8. 等视频进入完成或失败状态后，打开 screen_recording.mp4，并播放 audio.wav。
+
+初测正常结果应包含：
+- controls.jsonl 和 states.jsonl 持续增长；
+- audio.wav 能听清测试语句；
+- screen_recording.mp4 是实际变化的座舱画面，不是黑屏或冻结；
+- 管理器能分别显示遥测、音频、视频和多模态可用性。
+
+程序报告“有音频活动”只说明存在信号，不等于录到了清晰语音，必须人工试听。
+程序报告视频可解码也不等于画面内容正确，必须人工观看。
+
+三、10 分钟正式验收
+
+正式采集前，使用真实训练机型、显示模式、其他插件和麦克风完成一次连续 10 分钟测试。
+测试中持续穿插操纵、仪表变化、事件标注和语音，在视频和音频的开头、中间、结尾分别抽查。
+只有人工观看和试听均通过，且管理器没有对应模态错误，才可批准该电脑进行正式多模态采集。
+
+默认最终视频为 H.264/MP4：最大宽度 960、10 FPS、800 kbps、yuv420p，名义约 360 MB/小时。
+转码前的原生 AVI 可能很大，转码校验完成前必须预留足够空间。系统会完整解码源文件和输出文件，
+检查非黑帧，并要求两者时长误差不超过 max(2 秒, 1%)；只有全部通过后才删除原 AVI。
+
+四、异常不会自动废弃遥测
+
+音频设备被 Windows 中断时，插件只会重连原来选择的同一 endpoint，等待间隔依次为
+0.5、1、2、4、8 秒。断开期间按 QPC 时间轴填入静音。即使最终失败，也会封好可读取的 WAV，
+controls、states 和事件继续采集。
+
+视频转码由 video_processing.json 保存进度并用锁防止重复处理。视频完成或失败不会修改已经记录的
+遥测。session_summary.json v2 分别给出 telemetry_usable、audio_usable、video_usable 和
+multimodal_usable；不要因为单一音频或视频故障直接丢弃仍然有效的遥测。
+
+五、回传内容
+
+完成测试后，请回传整个 Session 文件夹和管理器中的完整验证结果。不要只发送 controls.jsonl，
+也不要修改 Session 内文件。视频问题还应保留 video_manifest.json、video_processing.json、
+转码日志、MP4、残留 AVI 和 X-Plane 根目录 Log.txt。
+
+六、常见问题
+
+- 没有麦克风：保持 Record Audio 关闭，不影响遥测和视频采集。
+- 试录无声：在插件 Microphone... 中刷新设备，检查 Windows 麦克风权限、静音状态和所选设备。
+- 运行中显示 Audio RECONNECTING：保持设备连接；插件只会尝试恢复原设备，不会静默切换麦克风。
+- 音频显示有活动但听不清：检查设备、输入增益和座舱噪声，重新完成 2 分钟初测。
+- 视频 Stop 后暂时没有 MP4：检查 PROCESSING 状态，或在管理器中验证 Session 以恢复处理。
+- 视频失败或全黑：保留原始 AVI 和处理文件并回传，不要手工删除后重试。
+- 提示 X-Plane 正在运行：完全退出 X-Plane 后再安装、更新或还原录像设置。
+- 插件未加载：回传 Log.txt 和 Plugin Admin 截图。
+
+七、数据注意事项
+
+Session 可能包含飞行位置、训练任务、教员标注、学员操纵和语音。请遵循学校的数据授权、
+脱敏、加密传输和留存规定，不要使用个人网盘或公开链接发送。
+
+完整验收步骤见 INSTALL_TEST_GUIDE.md；视频排查见 VIDEO_CAPTURE_TEST_GUIDE.md。
